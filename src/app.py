@@ -2,12 +2,17 @@ import atexit
 import os
 import signal
 import threading
+import time
+
 from pathlib import Path
+
+APP_STARTED_NS = time.monotonic_ns()
 
 import webview
 
 from engine import Engine
 from markdown_doc import parse_markdown
+from performance import elapsed_ms, monotonic_ns
 from settings import LANGUAGES, SPEAKERS, STYLES, load_preferences, model_path, save_preferences
 
 
@@ -23,10 +28,19 @@ class Bridge:
     def status(self):
         return self._engine.status()
 
-    def parse(self, text):
+    def parse(self, text, document_id):
+        if type(document_id) is not int or document_id <= 0:
+            raise ValueError('Invalid document ID')
         if not isinstance(text, str) or len(text) > 5_000_000:
             raise ValueError('Markdown files must be under 5 MB')
-        return parse_markdown(text)
+        started = monotonic_ns()
+        parsed = parse_markdown(text)
+        self._engine.trace.emit('markdown_parsed', document_id=document_id, duration_ms=elapsed_ms(started),
+                                paragraphs=len(parsed['paragraphs']),
+                                chunks=sum(len(item['chunks']) for item in parsed['paragraphs']))
+        if not self._engine.new_document(document_id):
+            return {'cancelled': True}
+        return parsed
 
     def open_markdown(self):
         files = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
@@ -42,28 +56,34 @@ class Bridge:
         with self._preference_lock:
             save_preferences(values)
 
-    def generate(self, job_id, text, voice):
-        return self._engine.submit(job_id, text, voice['speaker'], voice['language'], voice['instruct'])
+    def generate(self, job_id, text, voice, context):
+        return self._engine.submit(job_id, text, voice['speaker'], voice['language'], voice['instruct'],
+                                   document_id=context['document_id'], chunk_index=context['chunk_index'],
+                                   paragraph_index=context['paragraph_index'], run_id=context['run_id'], purpose=context['purpose'])
+
+    def trace(self, event, fields):
+        self._engine.trace.frontend(event, fields)
 
     def job(self, job_id):
         return self._engine.job(job_id)
 
-    def cancel(self, ids):
-        self._engine.cancel(ids)
+    def cancel(self, ids, reason='stop'):
+        permitted = {'stop', 'document', 'navigation', 'settings', 'error', 'pause'}
+        self._engine.cancel(ids, reason if reason in permitted else 'stop')
 
-    def export(self, keys, name):
+    def export(self, keys, name, document_id):
         safe_name = Path(name).stem + '.wav'
         files = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=safe_name,
                                                file_types=('WAV audio (*.wav)',))
         if not files:
             return False
         destination = Path(files[0] if isinstance(files, (tuple, list)) else files)
-        self._engine.export(keys, destination)
+        self._engine.export(keys, destination, document_id)
         return True
 
 
 def main(on_ready=None):
-    engine = Engine(model_path())
+    engine = Engine(model_path(), started_ns=APP_STARTED_NS)
     atexit.register(engine.close)
     bridge = Bridge(engine)
     ui = Path(__file__).with_name('ui')
