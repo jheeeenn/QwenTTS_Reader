@@ -37,7 +37,7 @@ class Bridge:
         parsed = parse_markdown(text)
         self._engine.trace.emit('markdown_parsed', document_id=document_id, duration_ms=elapsed_ms(started),
                                 paragraphs=len(parsed['paragraphs']),
-                                chunks=sum(len(item['chunks']) for item in parsed['paragraphs']))
+                                chunks=len(parsed['chunks']), baseline_chunks=sum(len(item['chunks']) for item in parsed['paragraphs']))
         if not self._engine.new_document(document_id):
             return {'cancelled': True}
         return parsed

@@ -3,8 +3,9 @@ from html import escape
 
 from markdown_it import MarkdownIt
 
+from chunk_plan import MAX_CHUNK, build_chunks
+
 URL = re.compile(r'(?:https?://|ftp://|www\.)[^\s<>]+|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', re.IGNORECASE)
-MAX_CHUNK = 260
 
 
 def chunk_text(text):
@@ -57,5 +58,5 @@ def parse_markdown(source):
         if index + 1 < len(tokens):
             tokens[index + 1].hidden = False
         parent.attrSet('data-paragraph', str(len(paragraphs)))
-        paragraphs.append({'text': text, 'chunks': chunk_text(text)})
-    return {'html': parser.renderer.render(tokens, parser.options, {}), 'paragraphs': paragraphs}
+        paragraphs.append({'text': text, 'chunks': chunk_text(text), 'heading': parent.type == 'heading_open'})
+    return {'html': parser.renderer.render(tokens, parser.options, {}), 'paragraphs': paragraphs, 'chunks': build_chunks(paragraphs)}
