@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; media-src blob: data:; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>QwenTTS Reader</title>
+<style>/* LOCAL_CSS */</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">QwenTTS <span>Reader</span></div>
+  <div class="status" role="status"><span id="status-dot" class="dot loading"></span><span id="model-status">Loading model…</span></div>
+  <button id="open" class="button">Open Markdown <span aria-hidden="true">↗</span></button>
+</header>
+<main>
+  <section class="reader" id="reader" aria-label="Markdown document">
+    <div class="document-meta" id="document-meta" hidden><span id="filename"></span><span id="paragraph-count"></span></div>
+    <div class="empty" id="empty">
+      <div class="file-symbol" aria-hidden="true">MD</div>
+      <h1>Open a document</h1>
+      <p>Drop a Markdown file here or choose a file to read aloud.</p>
+      <button class="button primary" id="empty-open">Choose Markdown file</button>
+    </div>
+    <article id="document" aria-label="Rendered Markdown"></article>
+  </section>
+  <aside aria-label="Voice settings">
+    <h2>Voice settings</h2>
+    <label for="speaker">Speaker</label>
+    <div class="select-wrap"><select id="speaker"></select></div>
+    <p id="speaker-description" class="hint"></p>
+    <label for="language">Language</label>
+    <div class="select-wrap"><select id="language"></select></div>
+    <label for="style">Speaking style</label>
+    <div class="select-wrap"><select id="style"></select></div>
+    <label for="instruct">Voice instruction</label>
+    <textarea id="instruct" rows="7" maxlength="2000" placeholder="Describe the tone, emotion and delivery…"></textarea>
+    <p class="hint">Voice changes apply to subsequent playback and exports.</p>
+    <div class="sidebar-footer"><button id="export" class="button full" disabled>Export audio <span aria-hidden="true">↓</span></button><p class="hint">WAV · Full document</p></div>
+  </aside>
+</main>
+<footer class="player">
+  <div class="timeline"><span id="time-current">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek within current audio chunk" disabled><span id="time-total">0:00</span></div>
+  <div class="controls">
+    <div class="progress"><strong id="playback-status">No document</strong><span id="position">—</span></div>
+    <div class="transport">
+      <button id="previous" class="icon-button" title="Previous paragraph" aria-label="Previous paragraph" disabled>⏮</button>
+      <button id="play" class="play-button" title="Play or pause" aria-label="Play" disabled>▶</button>
+      <button id="next" class="icon-button" title="Next paragraph" aria-label="Next paragraph" disabled>⏭</button>
+      <button id="stop" class="icon-button" title="Stop playback and generation" aria-label="Stop" disabled>■</button>
+    </div>
+    <label class="speed">Speed <span class="select-wrap"><select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select></span></label>
+  </div>
+  <div id="message" role="alert" hidden></div>
+</footer>
+<audio id="audio" preload="auto"></audio>
+<script>/* LOCAL_JS */</script>
+</body>
+</html>
