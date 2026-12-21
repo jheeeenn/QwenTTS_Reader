@@ -9,6 +9,7 @@ import wave
 from pathlib import Path
 
 from performance import elapsed_ms, monotonic_ns, timestamp
+from generation_profile import PROFILE_NAME, SAMPLING, SEED, generate_audio
 
 # Preserve a dedicated protocol stream even when native libraries write to stdout.
 protocol = os.fdopen(os.dup(sys.stdout.fileno()), 'w', buffering=1)
@@ -78,7 +79,10 @@ def synthesize(model, mx, np, request):
             reset_peak()
         except (RuntimeError, ValueError):
             pass
-    trace('inference_start', job_id, queue_ms=elapsed_ms(request['submitted_ns'], started), **memory(mx))
+    trace('inference_start', job_id, queue_ms=elapsed_ms(request['submitted_ns'], started),
+          sampling_profile=PROFILE_NAME, seed=SEED,
+          max_tokens=(model.generate_config or {}).get('max_new_tokens', 2048),
+          **SAMPLING, **memory(mx))
     first_yield = None
     rate = None
     frames = 0
@@ -86,10 +90,7 @@ def synthesize(model, mx, np, request):
     error_text = ''
     try:
         with wave.open(str(temp), 'wb') as output:
-            generation = model.generate_custom_voice(
-                text=request['text'], speaker=request['speaker'], language=request['language'].lower(),
-                instruct=request['instruct'] or None, verbose=False, stream=True, streaming_interval=1.0,
-            )
+            generation = generate_audio(model, mx, request['text'], request['speaker'], request['language'], request['instruct'])
             try:
                 for result in generation:
                     if first_yield is None:

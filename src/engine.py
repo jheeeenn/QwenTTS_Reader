@@ -12,6 +12,8 @@ import wave
 from pathlib import Path
 
 from audio_cache import AudioCache, SessionLease
+from chunk_plan import speech_units
+from generation_profile import PROFILE_NAME, SAMPLING, SEED
 from performance import PerformanceLog, elapsed_ms, monotonic_ns
 from settings import RUNTIME, SPEAKERS, LANGUAGES
 
@@ -52,7 +54,7 @@ class Engine:
             return
         files = [(str(p.relative_to(self.model)), p.stat().st_size, p.stat().st_mtime_ns)
                  for p in sorted(self.model.rglob('*')) if p.is_file() and p.suffix in {'.json', '.safetensors', '.txt'}]
-        self.fingerprint = hashlib.sha256(json.dumps([str(self.model), files, 'mlx-audio-0.6.12', 'pcm16-stream-v2']).encode()).hexdigest()
+        self.fingerprint = hashlib.sha256(json.dumps([str(self.model), files, 'mlx-audio-0.6.12', 'pcm16-stream-v2', PROFILE_NAME, SAMPLING, SEED]).encode()).hexdigest()
         env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1',
                    HF_HOME=str(runtime / 'huggingface'), XDG_CACHE_HOME=str(runtime / 'cache'), PYTHONDONTWRITEBYTECODE='1')
         started = monotonic_ns()
@@ -124,6 +126,8 @@ class Engine:
         if self.active in self.jobs:
             job['state'], job['error'] = kind, message.get('error', '')
             job['ready_ns'] = monotonic_ns()
+            job['inference_ms'] = metrics.get('inference_ms')
+            job['audio_ms'] = metrics.get('audio_ms')
         self.active = self.active_job = self.cancel_started = None
         if not self.closed:
             self.state = 'ready'
@@ -220,7 +224,9 @@ class Engine:
             path = self.cache / f'{key}.wav'
             started = monotonic_ns()
             context = dict(job_id=job_id, document_id=document_id, chunk_index=chunk_index,
-                           paragraph_index=paragraph_index, run_id=run_id, purpose=purpose)
+                           paragraph_index=paragraph_index, run_id=run_id, purpose=purpose,
+                           speaker=speaker, language=language.lower(), text_units=speech_units(text),
+                           instruction_id=hashlib.sha256((self.trace.session_id + instruct).encode()).hexdigest()[:16])
             request = dict(id=job_id, text=text, speaker=speaker, language=language, instruct=instruct,
                            destination=str(path), submitted_ns=started)
             job = dict(state='queued', path=path, request=request, context=context,
@@ -243,6 +249,12 @@ class Engine:
             result = {'state': state, 'error': job.get('error', '')}
             if state == 'done':
                 result['cache_hit'] = job['cache_hit']
+                if job['cache_hit']:
+                    with wave.open(str(job['path']), 'rb') as source:
+                        result['audio_ms'] = round(source.getnframes() * 1000 / source.getframerate(), 3)
+                else:
+                    result['audio_ms'] = job.get('audio_ms')
+                    result['inference_ms'] = job.get('inference_ms')
                 if job['context']['purpose'] != 'export':
                     started = monotonic_ns()
                     audio = job['path'].read_bytes()
