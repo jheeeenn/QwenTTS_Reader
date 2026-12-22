@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import sys
@@ -17,15 +18,21 @@ from section_plan import MAX_SECTION_UNITS
 from stream_playback import StreamPlayback
 from generation_profile import PROFILE_NAME, SAMPLING, SEED
 from performance import PerformanceLog, elapsed_ms, monotonic_ns
-from settings import RUNTIME, SPEAKERS, LANGUAGES
+from settings import RUNTIME, SPEAKERS, LANGUAGES, base_model_path
+from reference_conditioning import MODES, ReferenceStore, TRANSCRIPTS
 
 
 class Engine:
     def __init__(self, model, runtime=RUNTIME, started_ns=None):
         self.model = model.resolve()
+        self.base_model = base_model_path()
+        self.references = ReferenceStore(runtime)
         runtime.mkdir(parents=True, exist_ok=True)
         self.lease = SessionLease(runtime)
         try:
+            audio_root = (runtime / 'audio').resolve()
+            if self.base_model.is_relative_to(audio_root) or audio_root.is_relative_to(self.base_model):
+                raise RuntimeError('The temporary audio directory overlaps the Base model')
             self.trace = PerformanceLog(runtime, started_ns)
             self.storage = AudioCache(runtime, self.model, self.trace)
             self.document_id = 0
@@ -64,7 +71,7 @@ class Engine:
         self.trace.emit('worker_launch')
         with open(runtime / 'worker.log', 'a', encoding='utf-8') as log:
             try:
-                self.process = subprocess.Popen([sys.executable, '-u', str(Path(__file__).with_name('worker.py')), str(self.model)],
+                self.process = subprocess.Popen([sys.executable, '-u', str(Path(__file__).with_name('worker.py')), str(self.model), str(self.base_model)],
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                                 text=True, bufsize=1, env=env, start_new_session=True,
                                                 pass_fds=(self.lease.fd,))
@@ -112,7 +119,7 @@ class Engine:
         job['state'] = 'done'
         job['cache_hit'] = True
         job['ready_ns'] = monotonic_ns()
-        if job['context']['purpose'] != 'export':
+        if job['context']['purpose'] not in ('export', 'reference'):
             with wave.open(str(job['path']), 'rb') as source:
                 if source.getnchannels() != 1 or source.getsampwidth() != 2:
                     raise ValueError('Unexpected cached WAV format')
@@ -238,16 +245,33 @@ class Engine:
                 self.switching = False
 
     def submit(self, job_id, text, speaker, language, instruct, document_id=0, chunk_index=0,
-               paragraph_index=0, run_id=0, purpose='demand'):
+               paragraph_index=0, run_id=0, purpose='demand', synthesis_mode='custom', reference_id=None, seed=None):
         if not isinstance(text, str) or not text.strip() or speech_units(text) > MAX_SECTION_UNITS:
             raise ValueError('Invalid or oversized speech section')
         if speaker not in SPEAKERS or language not in LANGUAGES or not isinstance(instruct, str) or len(instruct) > 2000:
             raise ValueError('Invalid voice settings')
         if not isinstance(job_id, str) or not job_id.isascii() or not job_id.isdigit() or len(job_id) > 20:
             raise ValueError('Invalid job ID')
-        if any(type(value) is not int or value < 0 for value in (document_id, chunk_index, paragraph_index, run_id)) or purpose not in ('demand', 'prefetch', 'export'):
+        if any(type(value) is not int or value < 0 for value in (document_id, chunk_index, paragraph_index, run_id)) or purpose not in ('demand', 'prefetch', 'export', 'reference'):
             raise ValueError('Invalid speech context')
-        key = hashlib.sha256(json.dumps([self.fingerprint, text, speaker, language, instruct], ensure_ascii=False).encode()).hexdigest()
+        if synthesis_mode not in MODES:
+            raise ValueError('Invalid synthesis mode')
+        voice = dict(speaker=speaker, language=language, instruct=instruct)
+        reference = None
+        if synthesis_mode == 'custom':
+            reference_id = None
+        else:
+            if not self.base_model.is_dir():
+                raise ValueError('Base model folder not found')
+            if language not in TRANSCRIPTS:
+                raise ValueError('Reference conditioning supports explicit English or Chinese')
+            reference = self.references.get(reference_id, voice)
+            if not reference['approved']:
+                raise ValueError('Preview and approve a reference before reading')
+        if purpose == 'reference' and (synthesis_mode != 'custom' or text != TRANSCRIPTS.get(language)):
+            raise ValueError('Invalid reference generation')
+        key = hashlib.sha256(json.dumps([self.fingerprint, str(self.base_model), synthesis_mode, reference_id,
+                                       text, speaker, language, instruct, seed], ensure_ascii=False).encode()).hexdigest()
         with self.lock:
             if self.closed or self.state == 'error':
                 raise RuntimeError(self.error or 'Application is closing')
@@ -260,9 +284,11 @@ class Engine:
             context = dict(job_id=job_id, document_id=document_id, chunk_index=chunk_index,
                            section_index=chunk_index, paragraph_index=paragraph_index, run_id=run_id, purpose=purpose,
                            speaker=speaker, language=language.lower(), text_units=speech_units(text),
+                           synthesis_mode=synthesis_mode, reference_id=reference_id,
                            instruction_id=hashlib.sha256((self.trace.session_id + instruct).encode()).hexdigest()[:16])
             request = dict(id=job_id, text=text, speaker=speaker, language=language, instruct=instruct,
-                           destination=str(path), submitted_ns=started, stream_playback=purpose != 'export')
+                           destination=str(path), submitted_ns=started, stream_playback=purpose not in ('export', 'reference'),
+                           synthesis_mode=synthesis_mode, reference=reference, seed=seed if seed is not None else SEED)
             job = dict(state='queued', path=path, request=request, context=context,
                        submitted=started, cache_hit=False, pcm=bytearray(), rate=None)
             self.jobs[job_id] = job
@@ -289,7 +315,7 @@ class Engine:
                 else:
                     result['audio_ms'] = job.get('audio_ms')
                     result['inference_ms'] = job.get('inference_ms')
-                if job['context']['purpose'] != 'export':
+                if job['context']['purpose'] not in ('export', 'reference'):
                     started = monotonic_ns()
                     audio = job['path'].read_bytes()
                     result['audio'] = base64.b64encode(audio).decode('ascii')
@@ -313,7 +339,7 @@ class Engine:
     def select_stream(self, job_id, speed, wanted):
         with self.lock:
             job = self.jobs.get(job_id)
-            if self.closed or job is None or job['context']['purpose'] == 'export':
+            if self.closed or job is None or job['context']['purpose'] in ('export', 'reference'):
                 return {'state': 'cancelled'}
             return self.playback.select(job, speed, wanted)
 
@@ -358,13 +384,31 @@ class Engine:
         while not self.pending.empty():
             self.pending.get_nowait()
 
+    def generate_reference(self, job_id, voice):
+        transcript = TRANSCRIPTS.get(voice['language'])
+        if not transcript:
+            raise ValueError('Select English or Chinese to generate a reference')
+        return self.submit(job_id, transcript, voice['speaker'], voice['language'], voice['instruct'],
+                           document_id=self.document_id, purpose='reference', seed=secrets.randbits(31))
+
+    def save_reference(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job or job['state'] != 'done' or job['context']['purpose'] != 'reference':
+                raise ValueError('No completed reference generation')
+            request = job['request']
+            entry = self.references.save(job['path'], request, request['text'])
+            self.jobs.pop(job_id)
+            job['path'].unlink(missing_ok=True)
+            return {key: entry[key] for key in ('id', 'created', 'approved', 'transcript', 'seconds')}
+
     def export(self, keys, destination, document_id=None):
         if not keys or any(not isinstance(key, str) or len(key) != 64 or any(c not in '0123456789abcdef' for c in key) for key in keys):
             raise ValueError('Invalid audio export')
         destination = Path(destination)
         if destination.suffix.lower() != '.wav':
             destination = destination.with_name(destination.name + '.wav')
-        if self.storage.protected(destination) or destination.resolve().is_relative_to(self.model):
+        if self.storage.protected(destination) or destination.resolve().is_relative_to(self.model) or destination.resolve().is_relative_to(self.base_model) or destination.resolve().is_relative_to(self.references.root.resolve()):
             raise ValueError('Choose an export destination outside temporary audio and model directories')
         with self.lock:
             if self.closed or self.switching or (document_id is not None and document_id != self.document_id):

@@ -6,10 +6,10 @@ SEED = 101
 SAMPLING = {'temperature': 0.65, 'top_k': 40, 'top_p': 0.95, 'repetition_penalty': 1.05}
 
 
-def generate_audio(model, mx, text, speaker, language, instruct):
+def generate_audio(model, mx, text, speaker, language, instruct, seed=SEED):
     # The dedicated serialized worker owns the RNG. Reset it immediately before
     # each independent request so retries and new sessions reproduce the same draw.
-    mx.random.seed(SEED)
+    mx.random.seed(seed)
     return model.generate_custom_voice(text=text, speaker=speaker, language=language.lower(),
                                        instruct=instruct or None, verbose=False, stream=True,
                                        streaming_interval=1.0, **SAMPLING)
