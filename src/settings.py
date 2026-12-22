@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get('QWEN_READER_ROOT', Path(__file__).resolve().parent.parent)).expanduser().resolve()
 RUNTIME = ROOT / '.runtime'
 DEFAULT_MODEL = '~/.lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit'
+DEFAULT_BASE_MODEL = '~/.lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit'
 SPEAKERS = {
     'vivian': 'Vivian · Bright, youthful Chinese voice',
     'serena': 'Serena · Warm, gentle Chinese voice',
@@ -24,7 +25,7 @@ STYLES = {
     'calm': 'Speak gently and calmly, with a steady pace and soft, reassuring delivery.',
     'custom': '',
 }
-DEFAULTS = {'speaker': 'ryan', 'language': 'Auto', 'style': 'audiobook', 'instruct': STYLES['audiobook'], 'speed': 1.0}
+DEFAULTS = {'speaker': 'ryan', 'language': 'Auto', 'style': 'audiobook', 'instruct': STYLES['audiobook'], 'speed': 1.0, 'synthesis_mode': 'custom'}
 
 
 def model_path():
@@ -33,12 +34,20 @@ def model_path():
     return Path(os.environ.get('QWEN_TTS_MODEL', configured)).expanduser().resolve()
 
 
+def base_model_path():
+    config = ROOT / 'config.local.json'
+    configured = json.loads(config.read_text()).get('base_model_path', DEFAULT_BASE_MODEL) if config.exists() else DEFAULT_BASE_MODEL
+    return Path(os.environ.get('QWEN_TTS_BASE_MODEL', configured)).expanduser().resolve()
+
+
 def validate_preferences(values):
     result = dict(DEFAULTS)
     for key in ('speaker', 'language', 'style'):
         permitted = {'speaker': SPEAKERS, 'language': LANGUAGES, 'style': STYLES}[key]
         if values.get(key) in permitted:
             result[key] = values[key]
+    if values.get('synthesis_mode') in ('custom', 'embedding', 'icl'):
+        result['synthesis_mode'] = values['synthesis_mode']
     if isinstance(values.get('instruct'), str):
         result['instruct'] = values['instruct'][:2000]
     try:

@@ -26,6 +26,8 @@
   </section>
   <aside aria-label="Voice settings">
     <h2>Voice settings</h2>
+    <label for="synthesis_mode">Synthesis mode</label>
+    <div class="select-wrap"><select id="synthesis_mode"></select></div>
     <label for="speaker">Speaker</label>
     <div class="select-wrap"><select id="speaker"></select></div>
     <p id="speaker-description" class="hint"></p>
@@ -35,6 +37,18 @@
     <div class="select-wrap"><select id="style"></select></div>
     <label for="instruct">Voice instruction</label>
     <textarea id="instruct" rows="7" maxlength="2000" placeholder="Describe the tone, emotion and delivery…"></textarea>
+    <div id="reference-panel" hidden>
+      <label for="reference">Saved reference</label>
+      <div class="select-wrap"><select id="reference"></select></div>
+      <p class="hint" id="reference-hint"></p>
+      <div class="reference-actions">
+        <button id="preview-reference" class="button">Preview</button>
+        <button id="approve-reference" class="button">Approve</button>
+        <button id="regenerate-reference" class="button full">Generate new reference</button>
+      </div>
+      <audio id="reference-player" controls hidden></audio>
+      <details id="reference-details" hidden><summary>Reference transcript</summary><p id="reference-transcript"></p></details>
+    </div>
     <p class="hint">Voice changes apply to subsequent playback and exports.</p>
     <div class="sidebar-footer"><button id="export" class="button full" disabled>Export audio <span aria-hidden="true">↓</span></button><p class="hint">WAV · Full document</p></div>
   </aside>

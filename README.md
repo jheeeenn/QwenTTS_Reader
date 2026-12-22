@@ -17,6 +17,17 @@ The build only installs the GUI dependencies in `.runtime/vendor` when needed. I
 
 For another compatible environment, run `QWEN_TTS_PYTHON=/path/to/python3.11 ./scripts/build.sh`. If preparing a new environment, install the pinned packages in `requirements.txt` first. To use a different local CustomVoice model, create `config.local.json` in the project root containing `{"model_path":"/absolute/path/to/model"}`, or supply `QWEN_TTS_MODEL` when launching directly. The build is portable across Apple Silicon macOS installations with compatible Python 3.11 frameworks and must be rebuilt after moving the Python installation.
 
+### Optional Base checkpoint
+
+CustomVoice remains the default and works without a reference or Base checkpoint. For the two reference-conditioned modes, download the Base checkpoint and its bundled speech tokenizer to the external model directory:
+
+```sh
+~/qwen-tts-env/bin/hf download mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit \
+  --local-dir ~/.lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit
+```
+
+The downloaded snapshot occupies approximately 2.9 GiB (2.3 GiB for model weights and 651 MiB for the speech tokenizer). Set `base_model_path` in `config.local.json` or `QWEN_TTS_BASE_MODEL` for a different local path. No automatic downloads are performed at runtime. A single worker releases the previous model, collects Python objects, and clears the MLX allocator cache before loading the requested checkpoint. The app switches lazily on the next synthesis job; reference generation switches back to CustomVoice.
+
 ## Use
 
 Open or drop a Markdown document, choose any of the nine speakers, select language and speaking style, and edit the natural-language voice instruction. Press Play as soon as the model is ready. The reader builds bounded continuous reading sections around major headings and sentence or clause boundaries. It plays incremental PCM packets while synthesis continues, with a speed-adjusted initial buffer and adaptive prefetch of the next section. The timeline shows the generated portion of the current section (a `+` marks a growing duration). Seek anywhere within that available audio, including while synthesis is active. The highlighted paragraph range identifies the current section because the checkpoint provides audio frames without word timestamps. Click a paragraph or use previous/next to read from its exact text; an interior navigation request starts a fresh context for that section suffix. Export audio generates missing canonical sections and opens a save dialog for a complete WAV file.
@@ -104,15 +115,93 @@ The section A/B directory `.runtime/section-ab/run-*` retains joined WAVs, indiv
 ~/qwen-tts-env/bin/python scripts/section_benchmark.py --clean
 ```
 
+### Reference-conditioned experimental modes
+
+Choose **Synthesis mode** in Voice settings.
+
+- **CustomVoice (baseline)** uses the selected speaker and instruction as before.
+- **Base · speaker embedding** uses the approved 24 kHz mono reference waveform with no reference transcript. MLX Audio's Base path derives its speaker embedding for each independent section.
+- **Base · reference + transcript** uses the same waveform and exact reference transcript through native in-context learning (ICL). The Base model conditions the autoregressive talker on reference codec tokens, transcript embeddings and a speaker embedding, and primes the streaming decoder with the reference tail. The output contains only newly synthesized target text.
+
+Select explicit English or Chinese and the desired speaker, style and instruction. Pick a saved reference, preview it at the current playback speed, and verify that its spoken words match the displayed transcript. Approve it when its delivery is acceptable. **Generate new reference** uses CustomVoice and a new random seed to produce another candidate. Old approved recordings remain selectable. Changing a reference or voice settings stops the current read, so every playback run and export uses one immutable reference ID. The instruction and speaker settings define the reference creation and lookup; the installed Base API rejects direct CustomVoice instruction/speaker arguments. Other languages remain available in CustomVoice.
+
+The reusable `src/reference_conditioning.py` module provides reference storage and native Base generation. A decoded waveform is reused in memory until its reference or checkpoint changes. MLX Audio 0.6.12 internally caches ICL reference codec and transcript tokens; the app bounds that cache to the selected reference. The installed API has no public argument to pass a precomputed speaker embedding, and the implementation recomputes it for every request in both conditioned modes. No model monkeypatching, artificial continuation, native speed parameter, or audio normalization is used. ICL enforces a repetition penalty of at least 1.5 internally, while the remaining selected sampling parameters and per-section seed are preserved. The 650-unit section cap, streaming decoder, adaptive buffering and native playback speed are unchanged.
+
+Saved reference WAVs, transcript metadata and explicit approval markers reside in `.runtime/references/`. They are intentional reusable recordings, separate from disposable playback audio in `.runtime/audio/`. They survive document changes and application quit. Reference settings and approvals are local, and neither the recordings nor model weights are included in Git.
+
+#### Controlled Vivian / Calm experiment
+
+The benchmark uses the exact Calm instruction, Vivian, explicit English and Chinese, 1.25× playback, two short and three longer sections per language with identical text for A/B/C. The candidate references are 14.72 s (English) and 24.48 s (Chinese). Both remain pending user listening approval. Measured direct inference aggregates across the five sections per language:
+
+| Language | Mode | Audio (s) | RTF | Peak MLX (GB) | Short first yield (s) | Long first yield (s) |
+|---|---|---:|---:|---:|---:|---:|
+| English | A · CustomVoice | 96.16 | 0.435 | 4.20 | 0.47 | 0.45 |
+| English | B · embedding | 83.44 | 0.453 | 4.20 | 1.39 | 0.47 |
+| English | C · ICL | 72.72 | 0.484 | 4.70 | 2.43 | 0.62 |
+| Chinese | A · CustomVoice | 108.56 | 0.435 | 4.20 | 0.46 | 0.45 |
+| Chinese | B · embedding | 87.28 | 0.438 | 4.22 | 0.45 | 0.47 |
+| Chinese | C · ICL | 86.72 | 0.480 | 5.13 | 1.18 | 0.71 |
+
+The first ICL request per language encodes the reference; subsequent requests hit the native code cache. The third long section was added in a separate sequential run using the same immutable reference, so its ICL timings include a fresh reference encoding. A separate component timing run measured reference WAV loading at 3–19 ms, speaker embedding extraction at 16–32 ms, and cold codec encoding at 207 ms (English) and 434 ms (Chinese). Repeating that encoding took 79 and 123 ms respectively, which the native ICL code cache avoids on subsequent sections in the same reading. These component timings exclude the autoregressive prefill and decoder priming costs.
+
+| Acoustic proxy across sections | A · CustomVoice | B · embedding | C · ICL |
+|---|---:|---:|---:|
+| English short rate CV | 10.8% | 21.5% | 0.2% |
+| English long rate CV | 10.9% | 7.3% | 4.0% |
+| Chinese short rate CV | 23.7% | 2.2% | 1.0% |
+| Chinese long rate CV | 14.2% | 4.6% | 3.1% |
+| English short section-median pitch range (Hz) | 61.9 | 23.8 | 7.9 |
+| English long section-median pitch range (Hz) | 19.8 | 5.1 | 1.9 |
+| Chinese short section-median pitch range (Hz) | 13.1 | 13.2 | 5.9 |
+| Chinese long section-median pitch range (Hz) | 15.1 | 8.9 | 5.9 |
+
+Coefficient of variation (CV) uses text characters per generated audio second. RMS energy ranges across sections were 0.1–2.7 dB. These limited proxies are sensitive to words, phonetics and silence. They support further listening to ICL but cannot establish emotional consistency, naturalness or speaker identity. CustomVoice remains the default pending manual listening.
+
+Native WebKit/AVFoundation playback of both short documents at 1.25× measured:
+
+| Language | Mode | TTFA (s) | First yield (s) | Inter-section gap (ms) | Underruns |
+|---|---|---:|---:|---:|---:|
+| English | A | 1.087 | 0.518 | 98 | 0 |
+| English | B | 1.757 | 0.609 | 88 | 0 |
+| English | C | 2.233 | 1.635 | 117 | 0 |
+| Chinese | A | 1.710 | 0.486 | 167 | 0 |
+| Chinese | B | 1.673 | 0.512 | 99 | 0 |
+| Chinese | C | 2.322 | 1.797 | 95 | 0 |
+
+TTFA includes checkpoint switching when required. All six exports matched the controlled joined recordings byte-for-byte. The same worker PID handled all modes; MLX active allocation fell below 0.3 MB before each new model load (switches took 630–679 ms). Navigation, pause/resume, reference regeneration and explicit cancellation were exercised while the worker was synthesizing; shutdown during ICL inference cancelled in 237 ms, terminated the worker gracefully in 406 ms and cleared temporary audio. The native UI candidate list, preview decoding, approval and regeneration cancellation were also tested. The test-only approval markers and candidates were removed, leaving the two original pending candidates.
+
+Text completeness was checked with the separate local multilingual Whisper-small 4-bit model for each of 30 target sections and both references, after TTS exited. The English reference was recognized exactly (34 words); the Chinese reference had two written-character substitutions of homophones (的/地) and zero insertions or deletions (51 characters). All target sections ended below the model limit.
+
+| Language | Mode | Reference units | ASR substitutions | Deletions | Insertions |
+|---|---|---:|---:|---:|---:|
+| English | A | 193 words | 0 | 0 | 0 |
+| English | B | 193 words | 2 | 1 | 0 |
+| English | C | 193 words | 0 | 0 | 0 |
+| Chinese | A | 296 characters | 8 | 0 | 0 |
+| Chinese | B | 296 characters | 6 | 0 | 0 |
+| Chinese | C | 296 characters | 6 | 0 | 1 |
+
+The English B deletion is the recognizer's joined spelling of “flower beds”. Chinese comparisons normalize traditional/simplified script, and residual substitutions can reflect either recognition or pronunciation. The results are an automated completeness check; the reference candidates and delivery still require listening confirmation. The test-only ASR checkpoint was removed after validation.
+
+To reproduce with the reader closed:
+
+```sh
+~/qwen-tts-env/bin/python scripts/reference_benchmark.py custom run-conditioning
+~/qwen-tts-env/bin/python scripts/reference_benchmark.py base run-conditioning
+~/qwen-tts-env/bin/python scripts/reference_benchmark.py profile run-conditioning
+```
+
+The two inference phases run in separate processes under the reader's session lease. The run directory `.runtime/reference-ab/run-conditioning/` contains labelled A/B/C individual-section and joined WAVs, raw per-section timing, pitch/energy/rate metrics, and reference copies. The optional `scripts/reference_transcribe.py <local_whisper_checkpoint> <run_directory>` checks each reference and section with a separately loaded multilingual Whisper model. Play the joined samples at 1.25× for comparison across boundaries. Remove the retained experiment recordings with `scripts/reference_benchmark.py clean run-conditioning` while the reader is closed; reusable saved references are unaffected.
+
 ## Shutdown
 
-Close the window or choose Quit (Command+Q). The app stops its dedicated inference process, including during synthesis, with a bounded forced-termination fallback. After confirming the worker has exited, the app removes its temporary audio directory. The model remains loaded for the session. The application uses an in-process JavaScript bridge and has no listening HTTP server, login item or background service.
+Close the window or choose Quit (Command+Q). The app stops its dedicated inference process, including during synthesis, with a bounded forced-termination fallback. After confirming the worker has exited, the app removes its temporary audio directory. The current checkpoint stays loaded until a synthesis request requires the other checkpoint or the app quits. The application uses an in-process JavaScript bridge and has no listening HTTP server, login item or background service.
 
 ## Performance tracing
 
 The app appends JSON Lines to `.runtime/performance.log`. Each record has a UTC timestamp, a monotonic timestamp and a unique session ID. Document, playback run, job and section IDs correlate UI events and worker activity; the historical `chunk_index` field remains an alias of `section_index`. The active trace and four rotated files are limited to 1 MB each (5 MB total). These files are excluded from Git and survive normal quit and relaunch. No document text, filenames, voice instructions or audio payloads are recorded in the performance trace.
 
-The trace includes startup and model readiness, Markdown parsing and section/independent/original chunk counts, job queue/dispatch, first synthesis yield, inference and generated audio duration, RTF, MLX active/peak/cache bytes where available, prefetch, cache hits, packet delivery, native rendering, buffering, cancellation, export, worker termination and cleanup. It also records speaker/language selections, a session-scoped instruction digest for correlation, sampling profile and seed, estimated/available playback buffer durations and adaptive prefetch decisions. A normal shutdown writes `session_summary` with event counts, timing aggregates and weighted RTF (total completed inference time divided by generated audio duration).
+The trace includes startup and model readiness, Markdown parsing and section/independent/original chunk counts, job queue/dispatch, first synthesis yield, inference and generated audio duration, RTF, MLX active/peak/cache bytes where available, prefetch, cache hits, packet delivery, native rendering, buffering, cancellation, export, worker termination and cleanup. It also records speaker/language selections, a session-scoped instruction digest for correlation, sampling profile and seed, estimated/available playback buffer durations and adaptive prefetch decisions. Reference mode and opaque reference ID, model switch/unload timing and MLX allocation, and waveform and ICL cache reuse are also recorded. A normal shutdown writes `session_summary` with event counts, timing aggregates and weighted RTF (total completed inference time divided by generated audio duration).
 
 - `startup_ms` starts at Python application entry. `ui_ready` marks the bridge/UI becoming available and `model_ready` marks loaded weights and tokenizer.
 - `queue_ms` in `inference_start` is measured from backend enqueue to worker inference start. `first_yield_ms` is the time until the first MLX streaming yield. Input token counts, output codec token counts, packet count, context limit and output-limit termination are recorded.

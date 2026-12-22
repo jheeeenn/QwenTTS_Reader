@@ -1,4 +1,5 @@
 import atexit
+import base64
 import os
 import signal
 import threading
@@ -13,6 +14,7 @@ import webview
 from engine import Engine
 from markdown_doc import parse_markdown
 from performance import elapsed_ms, monotonic_ns
+from reference_conditioning import MODES, TRANSCRIPTS
 from settings import LANGUAGES, SPEAKERS, STYLES, load_preferences, model_path, save_preferences
 
 
@@ -23,7 +25,7 @@ class Bridge:
         self._preference_lock = threading.Lock()
 
     def initialize(self):
-        return dict(speakers=SPEAKERS, languages=LANGUAGES, styles=STYLES, preferences=load_preferences())
+        return dict(speakers=SPEAKERS, languages=LANGUAGES, styles=STYLES, preferences=load_preferences(), synthesis_modes=MODES, reference_languages=list(TRANSCRIPTS))
 
     def status(self):
         return self._engine.status()
@@ -60,7 +62,24 @@ class Bridge:
     def generate(self, job_id, text, voice, context):
         return self._engine.submit(job_id, text, voice['speaker'], voice['language'], voice['instruct'],
                                    document_id=context['document_id'], chunk_index=context['chunk_index'],
-                                   paragraph_index=context['paragraph_index'], run_id=context['run_id'], purpose=context['purpose'])
+                                   paragraph_index=context['paragraph_index'], run_id=context['run_id'], purpose=context['purpose'],
+                                   synthesis_mode=voice.get('synthesis_mode', 'custom'), reference_id=voice.get('reference_id'))
+
+    def references(self, voice):
+        return self._engine.references.list(voice)
+
+    def generate_reference(self, job_id, voice):
+        return self._engine.generate_reference(job_id, voice)
+
+    def save_reference(self, job_id):
+        return self._engine.save_reference(job_id)
+
+    def preview_reference(self, reference_id, voice):
+        reference = self._engine.references.get(reference_id, voice)
+        return base64.b64encode(Path(reference['audio']).read_bytes()).decode('ascii')
+
+    def approve_reference(self, reference_id, voice):
+        self._engine.references.approve(reference_id, voice)
 
     def trace(self, event, fields):
         self._engine.trace.frontend(event, fields)

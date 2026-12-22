@@ -5,6 +5,7 @@ let cursor = 0, anchor = null, epoch = 0, mode = 'idle', modelState = 'loading',
 let documentId = 0, loadSerial = 0, loadingDocument = false, runId = 0;
 let current = null, lookahead = null, runVoice = null, wanted = false, draggingSeek = false;
 let activeJobs = new Set(), controlTail = Promise.resolve();
+let referenceEntries = [], referenceBusy = false, referenceRefresh = 0;
 let playRequest = null, gap = null, packetGap = null, playback = null;
 let audioMsPerUnit = 75, estimatedRtf = 0.55;
 let media = {position_ms: 0, audio_ms: 0, buffer_ms: 0, complete: false, underruns: 0, speed: 1};
@@ -68,7 +69,8 @@ function showMessage(message = '') {
   $('message').hidden = !message;
 }
 function voice() {
-  return {speaker: $('speaker').value, language: $('language').value, instruct: $('instruct').value};
+  return {speaker: $('speaker').value, language: $('language').value, instruct: $('instruct').value,
+          synthesis_mode: $('synthesis_mode').value || 'custom', reference_id: $('reference').value || null};
 }
 function preferences() {
   return {...voice(), style: $('style').value, speed: Number($('speed').value)};
@@ -77,12 +79,13 @@ function setOptions(select, entries) {
   select.replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
 }
 function updateControls() {
-  const available = !loadingDocument && sections.length > 0 && !['loading', 'error', 'closing'].includes(modelState);
+  const referenceReady = $('synthesis_mode').value === 'custom' || referenceEntries.some(item => item.id === $('reference').value && item.approved);
+  const available = referenceReady && !referenceBusy && !loadingDocument && sections.length > 0 && !['loading', 'error', 'closing'].includes(modelState);
   const exporting = mode === 'exporting';
   $('play').disabled = !available || exporting;
   $('previous').disabled = !available || exporting || currentParagraph() === 0;
   $('next').disabled = !available || exporting || currentParagraph() === paragraphs.length - 1;
-  $('stop').disabled = mode === 'idle';
+  $('stop').disabled = mode === 'idle' && !referenceBusy;
   $('export').disabled = !available || exporting;
   $('play').textContent = wanted ? 'Ⅱ' : '▶';
   $('play').setAttribute('aria-label', wanted ? 'Pause' : 'Play');
@@ -116,6 +119,7 @@ function resetMedia() {
   refreshTime();
 }
 function stop(reset = false, reason = 'stop') {
+  if (referenceBusy) showMessage();
   if (mode !== 'idle') trace('playback_stop', {...chunkContext(cursor), reason});
   cancelPlayRequest(reason);
   finishPlayback(reason);
@@ -315,6 +319,7 @@ async function pollPlayback() {
   } finally { setTimeout(pollPlayback, 80); }
 }
 function startAt(index, reason = 'play', paragraph = currentParagraph()) {
+  $('reference-player').pause();
   stop(false, reason);
   cursor = index;
   anchor = paragraph;
@@ -401,16 +406,107 @@ async function init() {
   api = window.pywebview.api;
   const config = await api.initialize();
   styles = config.styles;
+  setOptions($('synthesis_mode'), Object.entries(config.synthesis_modes));
   setOptions($('speaker'), Object.entries(config.speakers).map(([value, label]) => [value, label.split(' · ')[0]]));
   setOptions($('language'), config.languages.map(value => [value, value]));
   setOptions($('style'), Object.keys(styles).map(value => [value, value[0].toUpperCase() + value.slice(1)]));
-  for (const key of ['speaker', 'language', 'style', 'instruct', 'speed']) $(key).value = config.preferences[key];
+  for (const key of ['speaker', 'language', 'style', 'instruct', 'speed', 'synthesis_mode']) $(key).value = config.preferences[key];
   if (!$('speed').value) $('speed').value = '1';
   const describe = () => { $('speaker-description').textContent = config.speakers[$('speaker').value].split(' · ')[1]; };
   describe();
   let saveTimer;
   function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => api.preferences(preferences()).catch(error => showMessage(String(error))), 100); }
-  function changed() { stop(false, 'settings'); resetEstimates(); save(); }
+  function resetPreview() {
+    const player = $('reference-player');
+    player.pause();
+    player.removeAttribute('src');
+    player.hidden = true;
+  }
+  function showReference() {
+    const selected = referenceEntries.find(item => item.id === $('reference').value);
+    const supported = config.reference_languages.includes($('language').value);
+    $('reference-panel').hidden = $('synthesis_mode').value === 'custom';
+    $('reference-hint').textContent = !supported ? 'Select English or Chinese.' :
+      selected ? (selected.approved ? 'Approved · fixed for each reading' : 'Listen and verify the transcript before approving.') :
+      'Generate a reference with the selected voice and instruction.';
+    $('preview-reference').disabled = !selected || referenceBusy;
+    $('approve-reference').disabled = !selected || selected.approved || referenceBusy;
+    $('regenerate-reference').disabled = !supported || referenceBusy;
+    $('reference').disabled = referenceBusy;
+    $('reference-details').hidden = !selected;
+    $('reference-transcript').textContent = selected?.transcript ?? '';
+    updateControls();
+  }
+  async function refreshReferences(preferred = null) {
+    const token = ++referenceRefresh;
+    const selectedVoice = voice();
+    const previous = preferred || selectedVoice.reference_id;
+    referenceEntries = [];
+    showReference();
+    try {
+      const entries = selectedVoice.synthesis_mode === 'custom' ? [] : await api.references(selectedVoice);
+      if (token !== referenceRefresh) return;
+      referenceEntries = entries;
+      setOptions($('reference'), entries.length ? entries.map(item =>
+        [item.id, (item.approved ? 'Approved · ' : 'Candidate · ') + new Date(item.created * 1000).toLocaleString()]) :
+        [['', 'No reference']]);
+      $('reference').value = entries.some(item => item.id === previous) ? previous :
+        (entries.find(item => item.approved)?.id || entries[0]?.id || '');
+      showReference();
+    } catch (error) { showMessage(String(error)); }
+  }
+  function changed() { stop(false, 'settings'); resetEstimates(); resetPreview(); save(); refreshReferences(); }
+  $('synthesis_mode').addEventListener('change', changed);
+  $('reference').addEventListener('change', () => { stop(false, 'settings'); resetPreview(); resetEstimates(); showReference(); });
+  $('preview-reference').onclick = async () => {
+    const selected = voice();
+    stop(false, 'settings');
+    try {
+      const encoded = await api.preview_reference(selected.reference_id, selected);
+      if (voice().reference_id !== selected.reference_id) return;
+      const player = $('reference-player');
+      player.src = 'data:audio/wav;base64,' + encoded;
+      player.hidden = false;
+      player.playbackRate = Number($('speed').value);
+      await player.play();
+    } catch (error) { showMessage(String(error)); }
+  };
+  $('approve-reference').onclick = async () => {
+    const selected = voice();
+    try { await api.approve_reference(selected.reference_id, selected); await refreshReferences(selected.reference_id); }
+    catch (error) { showMessage(String(error)); }
+  };
+  $('regenerate-reference').onclick = async () => {
+    stop(false, 'settings');
+    resetPreview();
+    const selected = voice(), id = String(++serial), token = epoch;
+    referenceBusy = true;
+    activeJobs.add(id);
+    showReference();
+    showMessage('Generating reference…');
+    try {
+      const result = await api.generate_reference(id, selected);
+      if (result.cancelled || token !== epoch) { await api.cancel([id], 'settings'); throw cancelled; }
+      while (token === epoch) {
+        const job = await api.stream_info(id);
+        if (job.state === 'done') {
+          const candidate = await api.save_reference(id);
+          activeJobs.delete(id);
+          if (token === epoch) { showMessage(); await refreshReferences(candidate.id); }
+          break;
+        }
+        if (job.state === 'error') throw Error(job.error);
+        if (job.state === 'cancelled') throw cancelled;
+        await delay(200);
+      }
+    } catch (error) { if (error !== cancelled && token === epoch) showMessage(String(error)); }
+    finally {
+      activeJobs.delete(id);
+      referenceBusy = false;
+      showReference();
+    }
+  };
+  await refreshReferences();
   $('speaker').addEventListener('change', () => { describe(); changed(); });
   $('language').addEventListener('change', changed);
   $('style').addEventListener('change', () => { if ($('style').value !== 'custom') $('instruct').value = styles[$('style').value]; changed(); });
@@ -421,6 +517,7 @@ async function init() {
       try { await applyStatus(entry, await control(entry, 'speed', Number($('speed').value))); }
       catch (error) { showMessage(String(error)); }
     }
+    $('reference-player').playbackRate = Number($('speed').value);
     save();
   });
   $('open').onclick = $('empty-open').onclick = openFile;

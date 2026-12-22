@@ -1,5 +1,6 @@
 """The sole owner of model weights and the Metal inference context."""
 import base64
+import gc
 import json
 import os
 import queue
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from performance import elapsed_ms, monotonic_ns, timestamp
 from generation_profile import PROFILE_NAME, SAMPLING, SEED, generate_audio
+from reference_conditioning import ReferenceConditioner
 
 # Preserve a dedicated protocol stream even when native libraries write to stdout.
 protocol = os.fdopen(os.dup(sys.stdout.fileno()), 'w', buffering=1)
@@ -68,7 +70,7 @@ def check_parent():
     os._exit(0)
 
 
-def synthesize(model, mx, np, request):
+def synthesize(model, mx, np, request, conditioner):
     global active_request
     job_id = request['id']
     destination = Path(request['destination'])
@@ -83,11 +85,17 @@ def synthesize(model, mx, np, request):
     max_tokens = (model.generate_config or {}).get('max_new_tokens') or 2048
     context_limit = model.config.talker_config.max_position_embeddings
     text_tokens = len(model.tokenizer.encode(request['text']))
-    instruction_tokens = len(model.tokenizer.encode(request['instruct'])) if request['instruct'] else 0
+    mode = request.get('synthesis_mode', 'custom')
+    instruction_tokens = len(model.tokenizer.encode(request['instruct'])) if mode == 'custom' and request['instruct'] else 0
+    reference = request.get('reference')
+    reference_tokens = 0
+    if mode == 'icl':
+        reference_tokens = len(model.tokenizer.encode(reference['transcript'])) + int(reference['seconds'] * 12.5) + 1
+    seed = request.get('seed', SEED)
     trace('inference_start', job_id, queue_ms=elapsed_ms(request['submitted_ns'], started),
-          sampling_profile=PROFILE_NAME, seed=SEED, max_tokens=max_tokens,
+          sampling_profile=PROFILE_NAME, seed=seed, reference_tokens=reference_tokens, max_tokens=max_tokens,
           text_tokens=text_tokens, instruction_tokens=instruction_tokens, context_limit=context_limit,
-          **SAMPLING, **memory(mx))
+          **dict(SAMPLING, repetition_penalty=max(SAMPLING['repetition_penalty'], 1.5) if mode == 'icl' else SAMPLING['repetition_penalty']), **memory(mx))
     first_yield = None
     rate = None
     frames = 0
@@ -96,10 +104,17 @@ def synthesize(model, mx, np, request):
     kind = 'done'
     error_text = ''
     try:
-        if text_tokens + instruction_tokens + max_tokens + 64 > context_limit:
+        if text_tokens + instruction_tokens + reference_tokens + max_tokens + 64 > context_limit:
             raise ValueError('Section and instruction exceed the model context budget')
         with wave.open(str(temp), 'wb') as output:
-            generation = generate_audio(model, mx, request['text'], request['speaker'], request['language'], request['instruct'])
+            if job_id in cancelled:
+                raise InterruptedError('Generation cancelled')
+            if mode == 'custom':
+                generation = generate_audio(model, mx, request['text'], request['speaker'], request['language'], request['instruct'], seed)
+            else:
+                conditioning = conditioner.prepare(model, reference)
+                trace('reference_conditioning', job_id, **conditioning)
+                generation = conditioner.generate(model, mx, request['text'], request['language'], mode, reference)
             try:
                 for result in generation:
                     if first_yield is None:
@@ -158,6 +173,7 @@ def synthesize(model, mx, np, request):
 
 
 def main():
+    global active_request
     started = monotonic_ns()
     threading.Thread(target=watch_parent, daemon=True).start()
     threading.Thread(target=check_parent, daemon=True).start()
@@ -174,11 +190,43 @@ def main():
     except Exception as error:
         send(type='fatal', error=str(error), metrics=timed_metrics(duration_ms=elapsed_ms(started)))
         return
+    model_kind = 'custom'
+    conditioner = ReferenceConditioner()
     while True:
         request = requests.get()
         if request.get('type') == 'quit':
             return
-        synthesize(model, mx, np, request)
+        target = 'custom' if request.get('synthesis_mode', 'custom') == 'custom' else 'base'
+        if model_kind != target:
+            switching = monotonic_ns()
+            trace('model_switch_start', request['id'], target=target)
+            # Release all model and waveform references before allocating the other checkpoint.
+            model = None
+            conditioner = ReferenceConditioner()
+            model_kind = None
+            gc.collect()
+            mx.clear_cache()
+            trace('model_unloaded', request['id'], **memory(mx))
+            try:
+                if request['id'] in cancelled:
+                    raise InterruptedError('Generation cancelled')
+                model = load_model(Path(sys.argv[1 if target == 'custom' else 2]))
+                if getattr(model.config, 'tts_model_type', None) != ('custom_voice' if target == 'custom' else 'base'):
+                    raise ValueError('Unexpected model checkpoint type')
+                model_kind = target
+                trace('model_switch_complete', request['id'], target=target,
+                      duration_ms=elapsed_ms(switching), **memory(mx))
+            except Exception as error:
+                model = None
+                gc.collect()
+                mx.clear_cache()
+                with request_lock:
+                    cancelled.discard(request['id'])
+                    active_request = None
+                send(type='cancelled' if isinstance(error, InterruptedError) else 'error', id=request['id'],
+                     error=str(error), metrics=timed_metrics(duration_ms=elapsed_ms(switching)))
+                continue
+        synthesize(model, mx, np, request, conditioner)
 
 
 if __name__ == '__main__':
