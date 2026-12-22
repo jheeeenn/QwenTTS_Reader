@@ -4,7 +4,8 @@ import wave
 from pathlib import Path
 
 from reference_conditioning import ReferenceStore, TRANSCRIPTS
-from settings import STYLES, validate_preferences
+from settings import STYLES, load_preferences, validate_preferences
+from unittest.mock import patch
 
 
 class ReferenceTests(unittest.TestCase):
@@ -32,7 +33,17 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.get('../preferences')
 
-    def test_legacy_preferences_default_to_custom_voice(self):
-        self.assertEqual(validate_preferences({})['synthesis_mode'], 'custom')
-        self.assertEqual(validate_preferences({'synthesis_mode': 'icl'})['synthesis_mode'], 'icl')
-        self.assertEqual(validate_preferences({'synthesis_mode': 'arbitrary'})['synthesis_mode'], 'custom')
+    def test_fresh_default_and_saved_synthesis_modes(self):
+        self.assertEqual(validate_preferences({})['synthesis_mode'], 'icl')
+        self.assertEqual(validate_preferences({})['language'], 'English')
+        for mode in ('custom', 'embedding', 'icl'):
+            self.assertEqual(validate_preferences({'synthesis_mode': mode})['synthesis_mode'], mode)
+        with tempfile.TemporaryDirectory() as directory, patch('settings.RUNTIME', Path(directory)):
+            self.assertEqual(load_preferences()['synthesis_mode'], 'icl')
+            path = Path(directory) / 'preferences.json'
+            path.write_text('{"speaker":"vivian","language":"Chinese","speed":1.25}')
+            self.assertEqual(load_preferences()['synthesis_mode'], 'custom')
+            path.write_text('{"speaker":"vivian","language":"Chinese","speed":1.25,"synthesis_mode":"embedding"}')
+            saved = load_preferences()
+            self.assertEqual((saved['speaker'], saved['language'], saved['speed'], saved['synthesis_mode']),
+                             ('vivian', 'Chinese', 1.25, 'embedding'))

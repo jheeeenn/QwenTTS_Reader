@@ -25,7 +25,7 @@ STYLES = {
     'calm': 'Speak gently and calmly, with a steady pace and soft, reassuring delivery.',
     'custom': '',
 }
-DEFAULTS = {'speaker': 'ryan', 'language': 'Auto', 'style': 'audiobook', 'instruct': STYLES['audiobook'], 'speed': 1.0, 'synthesis_mode': 'custom'}
+DEFAULTS = {'speaker': 'ryan', 'language': 'English', 'style': 'audiobook', 'instruct': STYLES['audiobook'], 'speed': 1.0, 'synthesis_mode': 'icl'}
 
 
 def model_path():
@@ -59,7 +59,10 @@ def validate_preferences(values):
 
 def load_preferences():
     try:
-        return validate_preferences(json.loads((RUNTIME / 'preferences.json').read_text()))
+        values = json.loads((RUNTIME / 'preferences.json').read_text())
+        # Preferences saved before synthesis modes existed used CustomVoice.
+        values.setdefault('synthesis_mode', 'custom')
+        return validate_preferences(values)
     except (OSError, ValueError, TypeError, AttributeError):
         return dict(DEFAULTS)
 
