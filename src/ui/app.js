@@ -1,31 +1,27 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const audio = $('audio');
-let api, settings, styles, documentName = '', paragraphs = [], chunks = [];
-let cursor = 0, epoch = 0, mode = 'idle', modelState = 'loading', serial = 0;
-let activeJobs = new Set(), prefetched = new Map(), objectURL = null;
+let api, styles, documentName = '', paragraphs = [], sections = [];
+let cursor = 0, anchor = null, epoch = 0, mode = 'idle', modelState = 'loading', serial = 0;
 let documentId = 0, loadSerial = 0, loadingDocument = false, runId = 0;
-let playback = null, playRequest = null, gap = null;
-let anchor = null, runVoice = null;
-let audioMsPerUnit = 75, estimatedRtf = 0.65;
-const MAX_PREFETCH = 3;
-
-function currentParagraph() {
-  return anchor ?? chunks[cursor]?.paragraph;
-}
-function resetEstimates() {
-  audioMsPerUnit = 75;
-  estimatedRtf = 0.65;
-}
+let current = null, lookahead = null, runVoice = null, wanted = false, draggingSeek = false;
+let activeJobs = new Set(), controlTail = Promise.resolve();
+let playRequest = null, gap = null, packetGap = null, playback = null;
+let audioMsPerUnit = 75, estimatedRtf = 0.55;
+let media = {position_ms: 0, audio_ms: 0, buffer_ms: 0, complete: false, underruns: 0, speed: 1};
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const cancelled = Symbol('cancelled');
 
 function trace(event, fields = {}) {
   api.trace(event, {...fields, client_monotonic_ms: performance.now(), client_epoch_ms: Date.now()}).catch(() => {});
 }
-function chunkContext(index, purpose = 'demand', paragraph = chunks[index]?.paragraph ?? 0) {
-  return {document_id: documentId, chunk_index: index, paragraph_index: paragraph, run_id: runId, purpose};
+function currentParagraph() { return anchor ?? sections[cursor]?.paragraph; }
+function chunkContext(index, purpose = 'demand', paragraph = sections[index]?.paragraph ?? 0) {
+  return {document_id: documentId, chunk_index: index, section_index: index, paragraph_index: paragraph, run_id: runId, purpose};
 }
+function mediaFields() {
+  return {position_ms: media.position_ms, audio_ms: media.audio_ms, speed: media.speed, buffer_ms: media.buffer_ms};
+}
+function resetEstimates() { audioMsPerUnit = 75; estimatedRtf = 0.55; }
 function beginPlayRequest(reason) {
   playRequest = {time: performance.now(), reason, context: chunkContext(cursor, 'demand', currentParagraph())};
   trace('play_request', {...playRequest.context, reason});
@@ -33,9 +29,6 @@ function beginPlayRequest(reason) {
 function cancelPlayRequest(reason) {
   if (playRequest) trace('play_request_cancelled', {...playRequest.context, reason, duration_ms: performance.now() - playRequest.time});
   playRequest = null;
-}
-function mediaFields() {
-  return {position_ms: audio.currentTime * 1000, audio_ms: Number.isFinite(audio.duration) ? audio.duration * 1000 : 0, speed: audio.playbackRate};
 }
 function accountPlayback() {
   if (playback && playback.playingSince !== null) {
@@ -50,7 +43,7 @@ function finishPlayback(reason) {
   playback = null;
 }
 function onPlaying() {
-  if (mode !== 'playing' || !playback || playback.token !== epoch || playback.playingSince !== null) return;
+  if (!playback || playback.playingSince !== null) return;
   const now = performance.now();
   playback.playingSince = now;
   playback.started = true;
@@ -64,8 +57,11 @@ function onPlaying() {
     trace('inter_chunk_buffer', {...playback.context, buffer_ms: now - gap});
     gap = null;
   }
+  if (packetGap !== null) {
+    trace('inter_packet_buffer', {...playback.context, buffer_ms: now - packetGap});
+    packetGap = null;
+  }
   trace('playback_start', fields);
-  fillBuffer();
 }
 function showMessage(message = '') {
   $('message').textContent = message;
@@ -81,54 +77,60 @@ function setOptions(select, entries) {
   select.replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
 }
 function updateControls() {
-  const available = !loadingDocument && chunks.length > 0 && !['loading', 'error', 'closing'].includes(modelState);
+  const available = !loadingDocument && sections.length > 0 && !['loading', 'error', 'closing'].includes(modelState);
   const exporting = mode === 'exporting';
   $('play').disabled = !available || exporting;
   $('previous').disabled = !available || exporting || currentParagraph() === 0;
   $('next').disabled = !available || exporting || currentParagraph() === paragraphs.length - 1;
   $('stop').disabled = mode === 'idle';
   $('export').disabled = !available || exporting;
-  $('play').textContent = ['playing', 'buffering'].includes(mode) ? 'Ⅱ' : '▶';
-  $('play').setAttribute('aria-label', ['playing', 'buffering'].includes(mode) ? 'Pause' : 'Play');
-  $('seek').disabled = !Number.isFinite(audio.duration) || !audio.src;
+  $('play').textContent = wanted ? 'Ⅱ' : '▶';
+  $('play').setAttribute('aria-label', wanted ? 'Pause' : 'Play');
+  $('seek').disabled = !current?.selected || media.audio_ms <= 0;
 }
 function markPosition(scroll = true) {
   const paragraph = currentParagraph();
-  const last = chunks[cursor]?.end_paragraph;
+  const last = sections[cursor]?.end_paragraph;
   $('document').querySelectorAll('[data-paragraph]').forEach(node => {
     const index = Number(node.dataset.paragraph);
     node.classList.toggle('current', index >= paragraph && index <= last);
   });
   if (scroll && paragraph !== undefined) $('document').querySelector(`[data-paragraph="${paragraph}"]`)?.scrollIntoView({block: 'nearest', behavior: 'smooth'});
   const range = paragraph === last ? `${paragraph + 1}` : `${paragraph + 1}–${last + 1}`;
-  $('position').textContent = paragraph === undefined ? '—' : `Paragraph ${range} of ${paragraphs.length} · Chunk ${cursor + 1} of ${chunks.length}`;
+  $('position').textContent = paragraph === undefined ? '—' : `Paragraph ${range} of ${paragraphs.length} · Section ${cursor + 1} of ${sections.length}`;
   updateControls();
 }
 function playbackStatus(text) { $('playback-status').textContent = text; updateControls(); }
-function clearAudio(reason = 'stop') {
-  finishPlayback(reason);
-  audio.pause();
-  audio.removeAttribute('src');
-  audio.load();
-  if (objectURL) URL.revokeObjectURL(objectURL);
-  objectURL = null;
-  $('seek').value = 0;
-  $('time-current').textContent = $('time-total').textContent = '0:00';
+function formatTime(ms) {
+  const seconds = Math.floor(Math.max(0, ms || 0) / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+function refreshTime() {
+  $('time-current').textContent = formatTime(media.position_ms);
+  $('time-total').textContent = `${formatTime(media.audio_ms)}${current?.selected && !media.complete ? '+' : ''}`;
+  if (!draggingSeek) $('seek').value = media.audio_ms ? Math.min(1000, Math.round(media.position_ms / media.audio_ms * 1000)) : 0;
+  updateControls();
+}
+function resetMedia() {
+  media = {position_ms: 0, audio_ms: 0, buffer_ms: 0, complete: false, underruns: 0, speed: Number($('speed').value)};
+  refreshTime();
 }
 function stop(reset = false, reason = 'stop') {
   if (mode !== 'idle') trace('playback_stop', {...chunkContext(cursor), reason});
   cancelPlayRequest(reason);
-  gap = null;
+  finishPlayback(reason);
+  gap = packetGap = null;
   epoch++;
   mode = 'idle';
+  wanted = false;
   const ids = [...activeJobs];
   activeJobs.clear();
-  prefetched.clear();
+  current = lookahead = null;
   if (ids.length) api.cancel(ids, reason).catch(() => {});
-  clearAudio(reason);
+  resetMedia();
   if (reset) { cursor = 0; anchor = null; }
   markPosition(false);
-  playbackStatus(chunks.length ? 'Ready to play' : 'No document');
+  playbackStatus(sections.length ? 'Ready to play' : 'No document');
 }
 async function loadDocument(name, text) {
   const nextDocument = ++loadSerial;
@@ -141,7 +143,7 @@ async function loadDocument(name, text) {
     documentId = nextDocument;
     documentName = name;
     paragraphs = parsed.paragraphs;
-    chunks = parsed.chunks;
+    sections = parsed.sections;
     anchor = null;
     resetEstimates();
     $('document').innerHTML = parsed.html;
@@ -152,12 +154,12 @@ async function loadDocument(name, text) {
     $('reader').scrollTop = 0;
     cursor = 0;
     markPosition(false);
-    playbackStatus(chunks.length ? 'Ready to play' : 'No spoken text');
+    playbackStatus(sections.length ? 'Ready to play' : 'No spoken text');
     showMessage();
   } finally {
     if (nextDocument === loadSerial) {
       loadingDocument = false;
-      if ($('playback-status').textContent === 'Opening document…') playbackStatus(chunks.length ? 'Ready to play' : 'No document');
+      if ($('playback-status').textContent === 'Opening document…') playbackStatus(sections.length ? 'Ready to play' : 'No document');
       updateControls();
     }
   }
@@ -168,125 +170,149 @@ async function openFile() {
     if (file) await loadDocument(file.name, file.text);
   } catch (error) { showMessage(String(error)); }
 }
-async function requestChunk(index, token, selectedVoice, purpose, paragraph = chunks[index].paragraph) {
+function enqueueSection(index, token, selectedVoice, purpose, paragraph = sections[index].paragraph) {
   const id = String(++serial);
   const context = {...chunkContext(index, purpose, paragraph), job_id: id};
-  const speech = chunks[index].anchors[paragraph];
-  const started = performance.now();
-  if (purpose === 'prefetch') trace('prefetch_start', context);
+  const speech = sections[index].anchors[paragraph];
+  const entry = {id, token, index, paragraph, context, units: speech.units, started: performance.now(), selected: false, finished: false};
   activeJobs.add(id);
-  try {
-    const response = await api.generate(id, speech.text, selectedVoice, context);
-    if (token !== epoch || response.cancelled) {
+  if (purpose === 'prefetch') trace('prefetch_start', context);
+  entry.promise = api.generate(id, speech.text, selectedVoice, context).then(async result => {
+    if (token !== epoch || result.cancelled) {
       await api.cancel([id], 'stop');
       throw cancelled;
     }
-    for (;;) {
-      if (token !== epoch) throw cancelled;
-      const transferStarted = performance.now();
-      const job = await api.job(id);
-      const transferMs = performance.now() - transferStarted;
-      if (token !== epoch) throw cancelled;
-      if (job.state === 'done') {
-        const completion = {...context, cache_hit: job.cache_hit};
-        if (job.audio) {
-          const bytes = job.audio.length * 3 / 4 - (job.audio.endsWith('==') ? 2 : job.audio.endsWith('=') ? 1 : 0);
-          trace('audio_transfer', {...completion, transfer_ms: transferMs, bytes});
-        }
-        if (purpose === 'prefetch') trace('prefetch_complete', {...completion, prefetch_ms: performance.now() - started});
-        if (purpose !== 'export' && job.audio_ms > 0 && speech.units > 0) {
-          audioMsPerUnit = .7 * audioMsPerUnit + .3 * job.audio_ms / speech.units;
-          if (!job.cache_hit && job.inference_ms > 0) estimatedRtf = .7 * estimatedRtf + .3 * job.inference_ms / job.audio_ms;
-        }
-        return {audio: job.audio, key: response.key, context: completion, audioMs: job.audio_ms};
-      }
-      if (job.state === 'error') throw Error(job.error);
-      if (job.state === 'cancelled') throw cancelled;
-      await delay(200);
-    }
-  } catch (error) {
-    if (purpose === 'prefetch' && error === cancelled) trace('prefetch_cancelled', {...context, duration_ms: performance.now() - started});
-    throw error;
-  } finally { activeJobs.delete(id); }
+    entry.key = result.key;
+    return entry;
+  }).catch(error => {
+    entry.error = error;
+    return entry;
+  });
+  return entry;
 }
-function prefetch(index, token, selectedVoice, purpose, paragraph = chunks[index]?.paragraph) {
-  if (index >= chunks.length || prefetched.has(index)) return;
-  const entry = {result: null};
-  // Keep only one synthesis outstanding; completed results contribute actual audio duration.
-  entry.promise = requestChunk(index, token, selectedVoice, purpose, paragraph)
-    .then(value => ({value}), error => ({error}))
-    .then(result => {
-      entry.result = result;
-      if (token === epoch) fillBuffer();
-      return result;
-    });
-  prefetched.set(index, entry);
+function observeGeneration(entry, info) {
+  if (!entry || entry.finished || info.state !== 'done') return;
+  entry.finished = true;
+  entry.context.cache_hit = !!info.cache_hit;
+  if (info.audio_ms > 0 && entry.units > 0) audioMsPerUnit = .7 * audioMsPerUnit + .3 * info.audio_ms / entry.units;
+  if (!info.cache_hit && info.inference_ms > 0 && info.audio_ms > 0) estimatedRtf = .7 * estimatedRtf + .3 * info.inference_ms / info.audio_ms;
+  if (entry.context.purpose === 'prefetch') trace('prefetch_complete', {...entry.context, audio_ms: info.audio_ms, prefetch_ms: performance.now() - entry.started});
 }
 function fillBuffer() {
-  if (mode !== 'playing' || !playback?.started || !runVoice || !Number.isFinite(audio.duration)) return;
-  const speed = Math.max(.5, audio.playbackRate);
-  let bufferedMs = Math.max(0, audio.duration - audio.currentTime) * 1000 / speed;
-  let index = cursor + 1;
-  while (index < chunks.length && prefetched.has(index)) {
-    const ready = prefetched.get(index).result;
-    if (!ready?.value) return;
-    bufferedMs += ready.value.audioMs / speed;
-    index++;
+  if (mode !== 'playing' || !playback?.started || !runVoice || !media.complete || !wanted || lookahead || cursor + 1 >= sections.length) return;
+  // A section's first packets, rather than the entire section, must be ready at the boundary.
+  const index = cursor + 1;
+  const estimatedAudio = sections[index].units * audioMsPerUnit;
+  const predicted = estimatedAudio * estimatedRtf;
+  const target = Math.min(20000, Math.max(6000, predicted * .5 + 2000));
+  if (media.buffer_ms > target) return;
+  trace('prefetch_plan', {...chunkContext(index, 'prefetch'), buffered_ms: media.buffer_ms,
+    target_buffer_ms: target, estimated_inference_ms: predicted, estimated_next_audio_ms: estimatedAudio, rtf: estimatedRtf});
+  lookahead = enqueueSection(index, epoch, runVoice, 'prefetch');
+}
+function control(entry, action, value = null) {
+  const command = controlTail.catch(() => {}).then(() => {
+    if (current !== entry || !entry.selected || entry.token !== epoch) return {state: 'cancelled'};
+    return api.stream_control(entry.id, action, value);
+  });
+  controlTail = command.catch(() => {});
+  return command;
+}
+async function applyStatus(entry, status) {
+  if (current !== entry || entry.token !== epoch || status.state === 'cancelled') return;
+  if (status.state === 'error') throw Error(status.error || 'Audio playback failed');
+  const previousUnderruns = media.underruns;
+  media = status;
+  refreshTime();
+  if (status.underruns > previousUnderruns) {
+    trace('audio_underrun', {...entry.context, buffer_ms: status.buffer_ms, underruns: status.underruns});
+    if (wanted && packetGap === null) packetGap = performance.now();
+    accountPlayback();
   }
-  const readyChunks = index - cursor - 1;
-  if (index >= chunks.length || readyChunks >= MAX_PREFETCH) return;
-  const predictedAudio = chunks[index].units * audioMsPerUnit;
-  const predictedInference = predictedAudio * estimatedRtf;
-  const targetMs = Math.min(22000, Math.max(8000, predictedInference * 1.5 + 2000));
-  if (readyChunks > 0 && bufferedMs >= targetMs) return;
-  trace('prefetch_plan', {...chunkContext(index, 'prefetch'), buffered_ms: bufferedMs,
-    target_buffer_ms: targetMs, estimated_inference_ms: predictedInference,
-    estimated_next_audio_ms: predictedAudio, ready_chunks: readyChunks, rtf: estimatedRtf});
-  prefetch(index, epoch, runVoice, 'prefetch');
+  if (status.state === 'ended') {
+    if (!wanted) return;
+    finishPlayback('ended');
+    gap = performance.now();
+    packetGap = null;
+    const next = lookahead;
+    lookahead = null;
+    current = null;
+    activeJobs.delete(entry.id);
+    await api.cancel([entry.id], 'ended');
+    if (entry.token === epoch) await playSection(entry.index + 1, epoch, runVoice, undefined, next);
+    return;
+  }
+  if (!wanted) { mode = 'paused'; playbackStatus('Paused'); return; }
+  if (status.state === 'playing') {
+    mode = 'playing';
+    onPlaying();
+    playbackStatus('Playing');
+  } else {
+    if (mode === 'playing') {
+      accountPlayback();
+      if (packetGap === null) packetGap = performance.now();
+    }
+    mode = 'buffering';
+    playbackStatus(status.audio_ms > 0 ? 'Buffering audio…' : 'Generating audio…');
+  }
 }
-function loadAudio(result, token) {
-  clearAudio('ended');
-  const started = performance.now();
-  const binary = atob(result.audio);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  objectURL = URL.createObjectURL(new Blob([bytes], {type: 'audio/wav'}));
-  audio.src = objectURL;
-  audio.playbackRate = Number($('speed').value);
-  playback = {context: result.context, token, started: false, playingSince: null, playedMs: 0};
-  trace('audio_decode', {...result.context, decode_ms: performance.now() - started, bytes: bytes.length});
-}
-async function playChunk(index, token, selectedVoice, paragraph = chunks[index]?.paragraph) {
+async function playSection(index, token, selectedVoice, paragraph = sections[index]?.paragraph, prepared = null) {
   if (token !== epoch) return;
-  if (index >= chunks.length) {
+  if (index >= sections.length) {
     stop(true, 'ended');
     playbackStatus('Finished');
     return;
   }
   cursor = index;
   anchor = paragraph;
-  mode = 'buffering';
+  mode = wanted ? 'buffering' : 'paused';
+  resetMedia();
   markPosition();
-  playbackStatus('Generating audio…');
-  prefetch(index, token, selectedVoice, 'demand', paragraph);
+  playbackStatus(wanted ? 'Generating audio…' : 'Paused');
+  const entry = prepared && prepared.index === index ? prepared : enqueueSection(index, token, selectedVoice, 'demand', paragraph);
+  current = entry;
   try {
-    const result = await prefetched.get(index).promise;
-    if (token !== epoch) return;
-    prefetched.delete(index);
-    if (result.error) throw result.error;
-    loadAudio(result.value, token);
-    if (mode === 'paused-buffering') { mode = 'paused'; playbackStatus('Paused'); return; }
-    mode = 'playing';
-    await audio.play();
-    if (token === epoch && mode === 'playing') playbackStatus('Playing');
+    await entry.promise;
+    if (token !== epoch || current !== entry) return;
+    if (entry.error) throw entry.error;
+    playback = {context: entry.context, started: false, playingSince: null, playedMs: 0};
+    const selectedWanted = wanted;
+    const speed = Number($('speed').value);
+    const status = await api.select_stream(entry.id, speed, selectedWanted);
+    if (token !== epoch || current !== entry) {
+      await api.cancel([entry.id], 'stop');
+      return;
+    }
+    entry.selected = true;
+    if (selectedWanted !== wanted) await control(entry, wanted ? 'resume' : 'pause');
+    if (speed !== Number($('speed').value)) await control(entry, 'speed', Number($('speed').value));
+    await applyStatus(entry, status);
   } catch (error) {
-    if (token === epoch) {
-      if (error === cancelled) { stop(); return; }
-      if (error.name === 'NotAllowedError') { cancelPlayRequest('error'); mode = 'paused'; playbackStatus('Press play to begin'); return; }
+    if (token === epoch && error !== cancelled) {
       stop(false, 'error');
       showMessage(String(error));
     }
   }
+}
+async function pollPlayback() {
+  const entry = current;
+  try {
+    if (entry?.selected && entry.token === epoch) {
+      const status = await control(entry, 'status');
+      if (current === entry && entry.token === epoch) {
+        await applyStatus(entry, status);
+        if (current === entry && status.complete && !entry.finished) observeGeneration(entry, await api.stream_info(entry.id));
+        if (current === entry && lookahead?.key && !lookahead.finished) {
+          const next = lookahead;
+          const info = await api.stream_info(next.id);
+          if (next === lookahead && next.token === epoch) observeGeneration(next, info);
+        }
+        fillBuffer();
+      }
+    }
+  } catch (error) {
+    if (entry?.token === epoch) { stop(false, 'error'); showMessage(String(error)); }
+  } finally { setTimeout(pollPlayback, 80); }
 }
 function startAt(index, reason = 'play', paragraph = currentParagraph()) {
   stop(false, reason);
@@ -294,29 +320,36 @@ function startAt(index, reason = 'play', paragraph = currentParagraph()) {
   anchor = paragraph;
   runVoice = voice();
   runId++;
+  wanted = true;
   beginPlayRequest(reason);
   showMessage();
-  playChunk(index, epoch, runVoice, paragraph);
+  playSection(index, epoch, runVoice, paragraph);
 }
 async function togglePlay() {
-  if (mode === 'playing' || mode === 'buffering') {
-    if (mode === 'playing') { accountPlayback(); audio.pause(); mode = 'paused'; }
-    else mode = 'paused-buffering';
-    trace('playback_pause', {...(playback?.context ?? chunkContext(cursor)), ...mediaFields(), reason: 'pause'});
-    cancelPlayRequest('pause');
-    gap = null;
-    playbackStatus(mode === 'paused' ? 'Paused' : 'Paused · preparing audio');
-  } else if (mode === 'paused-buffering') {
-    beginPlayRequest('resume'); mode = 'buffering'; playbackStatus('Generating audio…');
-  } else if (mode === 'paused') {
-    beginPlayRequest('resume');
-    try { mode = 'playing'; await audio.play(); if (mode === 'playing') playbackStatus('Playing'); }
-    catch (error) { cancelPlayRequest('error'); mode = 'paused'; playbackStatus('Paused'); showMessage(String(error)); }
+  if (mode === 'playing' || mode === 'buffering' || mode === 'paused') {
+    wanted = !wanted;
+    if (wanted) {
+      beginPlayRequest('resume');
+      mode = 'buffering';
+      playbackStatus('Buffering audio…');
+    } else {
+      accountPlayback();
+      cancelPlayRequest('pause');
+      gap = packetGap = null;
+      trace('playback_pause', {...(playback?.context ?? chunkContext(cursor)), ...mediaFields(), reason: 'pause'});
+      mode = 'paused';
+      playbackStatus('Paused');
+    }
+    const entry = current;
+    if (entry?.selected) {
+      try { await applyStatus(entry, await control(entry, wanted ? 'resume' : 'pause')); }
+      catch (error) { if (entry.token === epoch) { stop(false, 'error'); showMessage(String(error)); } }
+    }
   } else if (mode === 'idle' && !loadingDocument) startAt(cursor);
 }
 function goParagraph(paragraph) {
   if (loadingDocument) return;
-  const index = chunks.findIndex(chunk => chunk.paragraph <= paragraph && chunk.end_paragraph >= paragraph);
+  const index = sections.findIndex(section => section.paragraph <= paragraph && section.end_paragraph >= paragraph);
   if (index < 0) return;
   const wasActive = mode !== 'idle';
   stop(false, 'navigation');
@@ -329,13 +362,22 @@ async function exportAudio() {
   stop();
   mode = 'exporting';
   runId++;
-  const token = epoch, selectedVoice = voice(), keys = [], total = chunks.length, exportDocument = documentId;
+  const token = epoch, selectedVoice = voice(), keys = [], total = sections.length, exportDocument = documentId;
   try {
     for (let index = 0; index < total; index++) {
       playbackStatus(`Preparing export ${index + 1} / ${total}`);
-      const result = await requestChunk(index, token, selectedVoice, 'export');
-      if (token !== epoch) return;
-      keys.push(result.key);
+      const entry = enqueueSection(index, token, selectedVoice, 'export');
+      await entry.promise;
+      if (entry.error) throw entry.error;
+      for (;;) {
+        if (token !== epoch) throw cancelled;
+        const job = await api.job(entry.id);
+        if (token !== epoch) throw cancelled;
+        if (job.state === 'done') { keys.push(entry.key); activeJobs.delete(entry.id); break; }
+        if (job.state === 'error') throw Error(job.error);
+        if (job.state === 'cancelled') throw cancelled;
+        await delay(200);
+      }
     }
     if (token !== epoch) return;
     const saved = await api.export(keys, documentName, exportDocument);
@@ -343,17 +385,6 @@ async function exportAudio() {
     stop();
     playbackStatus(saved ? 'Audio exported' : 'Ready to play');
   } catch (error) { if (token === epoch) { stop(false, 'error'); if (error !== cancelled) showMessage(String(error)); } }
-}
-function formatTime(seconds) {
-  if (!Number.isFinite(seconds)) return '0:00';
-  return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-}
-function refreshTime() {
-  $('time-current').textContent = formatTime(audio.currentTime);
-  $('time-total').textContent = formatTime(audio.duration);
-  $('seek').value = audio.duration ? Math.round(audio.currentTime / audio.duration * 1000) : 0;
-  updateControls();
-  fillBuffer();
 }
 async function pollStatus() {
   try {
@@ -370,11 +401,10 @@ async function init() {
   api = window.pywebview.api;
   const config = await api.initialize();
   styles = config.styles;
-  settings = config.preferences;
   setOptions($('speaker'), Object.entries(config.speakers).map(([value, label]) => [value, label.split(' · ')[0]]));
   setOptions($('language'), config.languages.map(value => [value, value]));
   setOptions($('style'), Object.keys(styles).map(value => [value, value[0].toUpperCase() + value.slice(1)]));
-  for (const key of ['speaker', 'language', 'style', 'instruct', 'speed']) $(key).value = settings[key];
+  for (const key of ['speaker', 'language', 'style', 'instruct', 'speed']) $(key).value = config.preferences[key];
   if (!$('speed').value) $('speed').value = '1';
   const describe = () => { $('speaker-description').textContent = config.speakers[$('speaker').value].split(' · ')[1]; };
   describe();
@@ -385,7 +415,14 @@ async function init() {
   $('language').addEventListener('change', changed);
   $('style').addEventListener('change', () => { if ($('style').value !== 'custom') $('instruct').value = styles[$('style').value]; changed(); });
   $('instruct').addEventListener('input', () => { $('style').value = 'custom'; changed(); });
-  $('speed').addEventListener('change', () => { audio.playbackRate = Number($('speed').value); save(); });
+  $('speed').addEventListener('change', async () => {
+    const entry = current;
+    if (entry?.selected) {
+      try { await applyStatus(entry, await control(entry, 'speed', Number($('speed').value))); }
+      catch (error) { showMessage(String(error)); }
+    }
+    save();
+  });
   $('open').onclick = $('empty-open').onclick = openFile;
   $('play').onclick = togglePlay;
   $('stop').onclick = () => stop(true);
@@ -393,18 +430,20 @@ async function init() {
   $('next').onclick = () => goParagraph(currentParagraph() + 1);
   $('export').onclick = exportAudio;
   $('document').addEventListener('click', event => { const node = event.target.closest('[data-paragraph]'); if (node && mode !== 'exporting') goParagraph(Number(node.dataset.paragraph)); });
-  $('seek').addEventListener('input', () => { if (Number.isFinite(audio.duration)) audio.currentTime = Number($('seek').value) / 1000 * audio.duration; });
-  audio.addEventListener('timeupdate', refreshTime);
-  audio.addEventListener('loadedmetadata', refreshTime);
-  audio.addEventListener('playing', onPlaying);
-  audio.addEventListener('ended', () => {
-    if (mode === 'playing') {
-      finishPlayback('ended');
-      gap = performance.now();
-      playChunk(cursor + 1, epoch, runVoice);
+  $('seek').addEventListener('pointerdown', () => { draggingSeek = true; });
+  $('seek').addEventListener('pointerup', () => { draggingSeek = false; });
+  $('seek').addEventListener('pointercancel', () => { draggingSeek = false; });
+  $('seek').addEventListener('change', async () => {
+    const entry = current;
+    if (entry?.selected) {
+      const position = media.audio_ms * Number($('seek').value) / 1000;
+      accountPlayback();
+      packetGap = null;
+      if (wanted) mode = 'buffering';
+      try { await applyStatus(entry, await control(entry, 'seek', position)); }
+      catch (error) { showMessage(String(error)); }
     }
   });
-  audio.addEventListener('error', () => { if (audio.src && mode !== 'idle') { stop(false, 'error'); showMessage('Unable to play the generated WAV audio.'); } });
   document.addEventListener('dragover', event => { event.preventDefault(); $('reader').classList.add('dragging'); });
   document.addEventListener('dragleave', event => { if (!event.relatedTarget) $('reader').classList.remove('dragging'); });
   document.addEventListener('drop', async event => {
@@ -414,5 +453,6 @@ async function init() {
   });
   trace('ui_ready');
   pollStatus();
+  pollPlayback();
 }
 window.addEventListener('pywebviewready', () => init().catch(error => showMessage(String(error))));

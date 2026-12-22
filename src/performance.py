@@ -13,13 +13,13 @@ LOG_FILE_COUNT = 5
 FRONTEND_EVENTS = {
     'ui_ready', 'play_request', 'prefetch_start', 'prefetch_complete', 'prefetch_plan',
     'audio_transfer', 'audio_decode', 'playback_start', 'playback_end',
-    'playback_pause', 'playback_stop', 'inter_chunk_buffer', 'prefetch_cancelled', 'play_request_cancelled',
+    'playback_pause', 'playback_stop', 'inter_chunk_buffer', 'inter_packet_buffer', 'audio_underrun', 'prefetch_cancelled', 'play_request_cancelled',
 }
 FRONTEND_NUMBERS = {
-    'document_id', 'chunk_index', 'paragraph_index', 'run_id', 'client_monotonic_ms', 'client_epoch_ms',
+    'document_id', 'chunk_index', 'section_index', 'paragraph_index', 'run_id', 'client_monotonic_ms', 'client_epoch_ms',
     'duration_ms', 'ttfa_ms', 'buffer_ms', 'transfer_ms', 'decode_ms', 'audio_ms',
     'position_ms', 'speed', 'bytes', 'prefetch_ms', 'buffered_ms', 'target_buffer_ms',
-    'estimated_inference_ms', 'estimated_next_audio_ms', 'ready_chunks', 'rtf',
+    'estimated_inference_ms', 'estimated_next_audio_ms', 'ready_chunks', 'rtf', 'underruns',
 }
 FRONTEND_LABELS = {
     'reason': {'play', 'resume', 'navigation', 'ended', 'pause', 'stop', 'document', 'error', 'settings'},
@@ -135,11 +135,11 @@ class PerformanceLog:
             self.frontend_closed = True
             now = monotonic_ns()
             for start, fields in self.play_requests.values():
-                context = {key: value for key, value in fields.items() if key in {'document_id', 'chunk_index', 'paragraph_index', 'run_id'}}
+                context = {key: value for key, value in fields.items() if key in {'document_id', 'chunk_index', 'section_index', 'paragraph_index', 'run_id'}}
                 self._record('play_request_cancelled', {'source': 'backend', **context, 'reason': 'shutdown',
                                                        'observed_duration_ms': elapsed_ms(start, now)})
             for start, played, fields in self.playback.values():
-                context = {key: value for key, value in fields.items() if key in {'document_id', 'chunk_index', 'paragraph_index', 'run_id', 'job_id', 'purpose'}}
+                context = {key: value for key, value in fields.items() if key in {'document_id', 'chunk_index', 'section_index', 'paragraph_index', 'run_id', 'job_id', 'purpose'}}
                 if start is not None:
                     played += elapsed_ms(start, now)
                 self._record('playback_end', {'source': 'backend', **context, 'reason': 'shutdown',

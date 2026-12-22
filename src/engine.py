@@ -13,6 +13,8 @@ from pathlib import Path
 
 from audio_cache import AudioCache, SessionLease
 from chunk_plan import speech_units
+from section_plan import MAX_SECTION_UNITS
+from stream_playback import StreamPlayback
 from generation_profile import PROFILE_NAME, SAMPLING, SEED
 from performance import PerformanceLog, elapsed_ms, monotonic_ns
 from settings import RUNTIME, SPEAKERS, LANGUAGES
@@ -37,6 +39,7 @@ class Engine:
         self.switch_lock = threading.Lock()
         self.close_lock = threading.Lock()
         self.jobs = {}
+        self.playback = StreamPlayback()
         self.pending = queue.Queue()
         self.state = 'loading'
         self.error = ''
@@ -54,7 +57,7 @@ class Engine:
             return
         files = [(str(p.relative_to(self.model)), p.stat().st_size, p.stat().st_mtime_ns)
                  for p in sorted(self.model.rglob('*')) if p.is_file() and p.suffix in {'.json', '.safetensors', '.txt'}]
-        self.fingerprint = hashlib.sha256(json.dumps([str(self.model), files, 'mlx-audio-0.6.12', 'pcm16-stream-v2', PROFILE_NAME, SAMPLING, SEED]).encode()).hexdigest()
+        self.fingerprint = hashlib.sha256(json.dumps([str(self.model), files, 'mlx-audio-0.6.12', 'pcm16-section-stream-v3', PROFILE_NAME, SAMPLING, SEED]).encode()).hexdigest()
         env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1',
                    HF_HOME=str(runtime / 'huggingface'), XDG_CACHE_HOME=str(runtime / 'cache'), PYTHONDONTWRITEBYTECODE='1')
         started = monotonic_ns()
@@ -109,6 +112,12 @@ class Engine:
         job['state'] = 'done'
         job['cache_hit'] = True
         job['ready_ns'] = monotonic_ns()
+        if job['context']['purpose'] != 'export':
+            with wave.open(str(job['path']), 'rb') as source:
+                if source.getnchannels() != 1 or source.getsampwidth() != 2:
+                    raise ValueError('Unexpected cached WAV format')
+                job['rate'] = source.getframerate()
+                job['pcm'].extend(source.readframes(source.getnframes()))
         self.trace.emit('cache_hit', **job['context'], queue_ms=elapsed_ms(job['submitted']))
 
     def _complete_active(self, message):
@@ -128,10 +137,32 @@ class Engine:
             job['ready_ns'] = monotonic_ns()
             job['inference_ms'] = metrics.get('inference_ms')
             job['audio_ms'] = metrics.get('audio_ms')
+            if self.playback.job is job:
+                self.playback.update()
         self.active = self.active_job = self.cancel_started = None
         if not self.closed:
             self.state = 'ready'
         self.condition.notify_all()
+
+    def _packet(self, message):
+        if message.get('id') != self.active:
+            return
+        job = self.jobs.get(self.active)
+        if job is None:  # cancelled job: the partial is discarded by the worker
+            return
+        rate = message['rate']
+        pcm = base64.b64decode(message['pcm'], validate=True)
+        if rate <= 0 or (job['rate'] is not None and job['rate'] != rate):
+            raise ValueError('Unexpected streaming sample rate')
+        if message['offset'] != len(job['pcm']) // 2 or len(pcm) != message['frames'] * 2:
+            raise ValueError('Missing or malformed audio packet')
+        job['rate'] = rate
+        job['pcm'].extend(pcm)
+        self.trace.emit('audio_packet_received', **job['context'], packet_frames=message['frames'], packet_offset_frames=message['offset'], sample_rate=rate,
+                        generated_ms=round(len(job['pcm']) * 500 / rate, 3), bytes=len(pcm),
+                        packet_transfer_ms=elapsed_ms(message['sent_ns']))
+        if self.playback.job is job:
+            self.playback.update()
 
     def _read(self):
         try:
@@ -139,7 +170,9 @@ class Engine:
                 message = json.loads(line)
                 with self.condition:
                     kind = message['type']
-                    if kind == 'trace':
+                    if kind == 'packet':
+                        self._packet(message)
+                    elif kind == 'trace':
                         context = self.active_job['context'] if self.active_job and message.get('id') == self.active else {}
                         self.trace.emit(message['event'], **context, **message.get('metrics', {}))
                     elif kind == 'fatal':
@@ -187,6 +220,7 @@ class Engine:
             self.switching = True
             old_document = self.document_id
             self.latest_document_id = document_id  # reject out-of-order document loads
+            self.playback.detach()
             self._cancel_all('document')
             try:
                 if not self.condition.wait_for(lambda: self.active is None or self.closed, timeout=20):
@@ -205,8 +239,8 @@ class Engine:
 
     def submit(self, job_id, text, speaker, language, instruct, document_id=0, chunk_index=0,
                paragraph_index=0, run_id=0, purpose='demand'):
-        if not isinstance(text, str) or not text.strip() or len(text) > 300:
-            raise ValueError('Invalid speech chunk')
+        if not isinstance(text, str) or not text.strip() or speech_units(text) > MAX_SECTION_UNITS:
+            raise ValueError('Invalid or oversized speech section')
         if speaker not in SPEAKERS or language not in LANGUAGES or not isinstance(instruct, str) or len(instruct) > 2000:
             raise ValueError('Invalid voice settings')
         if not isinstance(job_id, str) or not job_id.isascii() or not job_id.isdigit() or len(job_id) > 20:
@@ -224,13 +258,13 @@ class Engine:
             path = self.cache / f'{key}.wav'
             started = monotonic_ns()
             context = dict(job_id=job_id, document_id=document_id, chunk_index=chunk_index,
-                           paragraph_index=paragraph_index, run_id=run_id, purpose=purpose,
+                           section_index=chunk_index, paragraph_index=paragraph_index, run_id=run_id, purpose=purpose,
                            speaker=speaker, language=language.lower(), text_units=speech_units(text),
                            instruction_id=hashlib.sha256((self.trace.session_id + instruct).encode()).hexdigest()[:16])
             request = dict(id=job_id, text=text, speaker=speaker, language=language, instruct=instruct,
-                           destination=str(path), submitted_ns=started)
+                           destination=str(path), submitted_ns=started, stream_playback=purpose != 'export')
             job = dict(state='queued', path=path, request=request, context=context,
-                       submitted=started, cache_hit=False)
+                       submitted=started, cache_hit=False, pcm=bytearray(), rate=None)
             self.jobs[job_id] = job
             self.trace.emit('job_queued', **context)
             if path.is_file():
@@ -266,10 +300,45 @@ class Engine:
                 self.jobs.pop(job_id, None)
             return result
 
+    def stream_info(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return {'state': 'cancelled'}
+            rate = job.get('rate')
+            return {'state': job['state'], 'error': job.get('error', ''), 'cache_hit': job['cache_hit'],
+                    'audio_ms': round(len(job['pcm']) * 500 / rate, 3) if rate else 0,
+                    'inference_ms': job.get('inference_ms')}
+
+    def select_stream(self, job_id, speed, wanted):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if self.closed or job is None or job['context']['purpose'] == 'export':
+                return {'state': 'cancelled'}
+            return self.playback.select(job, speed, wanted)
+
+    def stream_control(self, job_id, action, value=None):
+        with self.lock:
+            if self.closed or self.playback.job is not self.jobs.get(job_id) or self.playback.job is None:
+                return {'state': 'cancelled'}
+            if action == 'pause':
+                return self.playback.set_wanted(False)
+            if action == 'resume':
+                return self.playback.set_wanted(True)
+            if action == 'seek':
+                return self.playback.seek(value)
+            if action == 'speed':
+                return self.playback.set_speed(value)
+            if action == 'status':
+                return self.playback.update()
+            raise ValueError('Unknown playback control')
+
     def cancel(self, job_ids, reason='stop'):
         with self.lock:
             for job_id in job_ids:
                 job = self.jobs.pop(job_id, None)
+                if job is not None and self.playback.job is job:
+                    self.playback.detach()
                 if self.active == job_id and self.cancel_started is None and self.process and self.process.poll() is None:
                     self.cancel_started = monotonic_ns()
                     self.trace.emit('cancellation_requested', **self.active_job['context'], reason=reason, active=True)
@@ -335,6 +404,7 @@ class Engine:
                 self.trace.finish_frontend()
                 self.closed = True
                 self.state = 'closing'
+                self.playback.close()
                 self._cancel_all('shutdown')
                 self.condition.notify_all()
                 process = self.process

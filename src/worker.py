@@ -1,4 +1,5 @@
 """The sole owner of model weights and the Metal inference context."""
+import base64
 import json
 import os
 import queue
@@ -79,16 +80,24 @@ def synthesize(model, mx, np, request):
             reset_peak()
         except (RuntimeError, ValueError):
             pass
+    max_tokens = (model.generate_config or {}).get('max_new_tokens') or 2048
+    context_limit = model.config.talker_config.max_position_embeddings
+    text_tokens = len(model.tokenizer.encode(request['text']))
+    instruction_tokens = len(model.tokenizer.encode(request['instruct'])) if request['instruct'] else 0
     trace('inference_start', job_id, queue_ms=elapsed_ms(request['submitted_ns'], started),
-          sampling_profile=PROFILE_NAME, seed=SEED,
-          max_tokens=(model.generate_config or {}).get('max_new_tokens', 2048),
+          sampling_profile=PROFILE_NAME, seed=SEED, max_tokens=max_tokens,
+          text_tokens=text_tokens, instruction_tokens=instruction_tokens, context_limit=context_limit,
           **SAMPLING, **memory(mx))
     first_yield = None
     rate = None
     frames = 0
+    packet_count = 0
+    output_tokens = 0
     kind = 'done'
     error_text = ''
     try:
+        if text_tokens + instruction_tokens + max_tokens + 64 > context_limit:
+            raise ValueError('Section and instruction exceed the model context budget')
         with wave.open(str(temp), 'wb') as output:
             generation = generate_audio(model, mx, request['text'], request['speaker'], request['language'], request['instruct'])
             try:
@@ -104,9 +113,16 @@ def synthesize(model, mx, np, request):
                     if int(result.sample_rate) != rate:
                         raise RuntimeError('Unexpected audio sample-rate change')
                     audio = np.asarray(result.audio, dtype=np.float32).reshape(-1)
-                    pcm = (np.clip(audio, -1, 1) * 32767).astype('<i2')
-                    output.writeframes(pcm.tobytes())
-                    frames += len(pcm)
+                    pcm = (np.clip(audio, -1, 1) * 32767).astype('<i2').tobytes()
+                    output.writeframes(pcm)
+                    count = len(pcm) // 2
+                    output_tokens += int(result.token_count)
+                    if count:
+                        packet_count += 1
+                        if request.get('stream_playback'):
+                            send(type='packet', id=job_id, rate=rate, offset=frames, frames=count,
+                                 pcm=base64.b64encode(pcm).decode('ascii'), sent_ns=monotonic_ns())
+                        frames += count
             finally:
                 if job_id in cancelled:
                     generation.close()
@@ -116,6 +132,8 @@ def synthesize(model, mx, np, request):
                 raise InterruptedError('Generation cancelled')
             if not frames:
                 raise RuntimeError('The model returned no audio')
+            if output_tokens >= max_tokens:
+                raise RuntimeError('The section reached the model generation limit; its audio may be incomplete')
         temp.replace(destination)
     except InterruptedError as error:
         kind, error_text = 'cancelled', str(error)
@@ -126,7 +144,9 @@ def synthesize(model, mx, np, request):
     finally:
         duration = elapsed_ms(started)
         audio_ms = round(frames * 1000 / rate, 3) if rate else 0
-        metrics = timed_metrics(inference_ms=duration, audio_ms=audio_ms, **memory(mx))
+        metrics = timed_metrics(inference_ms=duration, audio_ms=audio_ms, packets=packet_count,
+                                output_codec_tokens=output_tokens, ended_below_limit=kind == 'done' and output_tokens < max_tokens,
+                                **memory(mx))
         if first_yield is not None:
             metrics['first_yield_ms'] = first_yield
         if audio_ms:
