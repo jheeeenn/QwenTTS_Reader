@@ -4,6 +4,7 @@ from html import escape
 from markdown_it import MarkdownIt
 
 from chunk_plan import MAX_CHUNK, build_chunks
+from section_plan import build_sections
 
 URL = re.compile(r'(?:https?://|ftp://|www\.)[^\s<>]+|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', re.IGNORECASE)
 
@@ -58,5 +59,6 @@ def parse_markdown(source):
         if index + 1 < len(tokens):
             tokens[index + 1].hidden = False
         parent.attrSet('data-paragraph', str(len(paragraphs)))
-        paragraphs.append({'text': text, 'chunks': chunk_text(text), 'heading': parent.type == 'heading_open'})
-    return {'html': parser.renderer.render(tokens, parser.options, {}), 'paragraphs': paragraphs, 'chunks': build_chunks(paragraphs)}
+        paragraphs.append({'text': text, 'chunks': chunk_text(text), 'heading': parent.type == 'heading_open',
+                           'heading_level': int(parent.tag[1:]) if parent.type == 'heading_open' else 0})
+    return {'html': parser.renderer.render(tokens, parser.options, {}), 'paragraphs': paragraphs, 'chunks': build_chunks(paragraphs), 'sections': build_sections(paragraphs)}

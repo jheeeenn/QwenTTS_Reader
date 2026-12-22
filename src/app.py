@@ -37,7 +37,8 @@ class Bridge:
         parsed = parse_markdown(text)
         self._engine.trace.emit('markdown_parsed', document_id=document_id, duration_ms=elapsed_ms(started),
                                 paragraphs=len(parsed['paragraphs']),
-                                chunks=len(parsed['chunks']), baseline_chunks=sum(len(item['chunks']) for item in parsed['paragraphs']))
+                                chunks=len(parsed['sections']), independent_chunks=len(parsed['chunks']),
+                                baseline_chunks=sum(len(item['chunks']) for item in parsed['paragraphs']))
         if not self._engine.new_document(document_id):
             return {'cancelled': True}
         return parsed
@@ -67,8 +68,17 @@ class Bridge:
     def job(self, job_id):
         return self._engine.job(job_id)
 
+    def stream_info(self, job_id):
+        return self._engine.stream_info(job_id)
+
+    def select_stream(self, job_id, speed, wanted):
+        return self._engine.select_stream(job_id, speed, wanted)
+
+    def stream_control(self, job_id, action, value=None):
+        return self._engine.stream_control(job_id, action, value)
+
     def cancel(self, ids, reason='stop'):
-        permitted = {'stop', 'document', 'navigation', 'settings', 'error', 'pause'}
+        permitted = {'stop', 'document', 'navigation', 'settings', 'error', 'pause', 'ended'}
         self._engine.cancel(ids, reason if reason in permitted else 'stop')
 
     def export(self, keys, name, document_id):
