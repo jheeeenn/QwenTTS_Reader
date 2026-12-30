@@ -2,7 +2,9 @@
 
 A local Markdown reader and editor for Apple Silicon Macs. Open a document to read or listen, then switch to editing whenever you need to change a line. Speech synthesis runs offline with Qwen3-TTS and MLX Audio.
 
-![Split Editor with bilingual Markdown and live preview](docs/editor.png)
+![Split Editor showing the formatting toolbar, bilingual preview, Saved indicator and 1.1× playback](docs/editor.png)
+
+[v1.1.1](https://github.com/jheeeenn/QwenTTS_Reader/releases/tag/v1.1.1) fixes a freeze when closing the window or quitting after saving a new document.
 
 ## Read, edit and listen
 
@@ -19,9 +21,13 @@ Existing files open in **Reader**. Choose **Edit** for a syntax-highlighted edit
 | Previous · Next paragraph | ⌘[ · ⌘] |
 | Voice settings · Export WAV | ⌘, · ⇧⌘E |
 
-Use **File → Open Recent** to revisit a document and **Edit → Markdown** for headings, lists, quotes and code. The app works with one UTF-8 document at a time, up to 5 MB. It prompts before discarding unsaved changes. If another app changes the file, Save As lets you keep a separate copy.
+Use the toolbar above either editor to format text, add headings and lists, or insert quotes, links and code. The same commands are available under **Edit → Markdown**.
 
-**Edit while listening.** Each reading uses a snapshot. Typing updates the preview while playback, pause, resume and navigation continue using the original text. Stop and press Play to hear the latest edits. WAV export uses the draft at the start of export.
+**Saved** appears beside the model status when your draft matches the saved file. New documents and edits show **Not saved**. Click the indicator or press ⌘S to save. Use **File → Open Recent** to revisit a document.
+
+The app works with one UTF-8 document at a time, up to 5 MB. It prompts before discarding unsaved changes. If another app changes the file, Save As lets you keep a separate copy.
+
+**Edit while listening.** Choose a playback speed from 0.5× to 2×, including 1.1× for a slight increase. Each reading uses a snapshot. Typing updates the preview while playback, pause, resume and navigation continue using the original text. Stop and press Play to hear the latest edits. WAV export uses the draft at the start of export.
 
 ## Voice settings
 
@@ -55,6 +61,6 @@ Keep the app in `dist/` alongside the project. The build installs local GUI depe
 
 ## Project background
 
-**v1.1.0** adds Markdown editing to the completed narration experiment for 大肥鱼 (Big Fish), a future AI companion project. In the owner's subjective listening tests on long English and Chinese documents, ICL gave the most consistent voice, emotion and accent. Playback felt seamless, with slight acceleration within long sections. Conversational latency and deliberate emotional expression remain separate research questions.
+QwenTTS Reader grew out of a narration experiment for 大肥鱼 (Big Fish), a future AI companion project. In the owner's subjective listening tests on long English and Chinese documents, ICL gave the most consistent voice, emotion and accent. Playback felt seamless, with slight acceleration within long sections. Conversational latency and deliberate emotional expression remain separate research questions.
 
 [Original listening evaluation and measurements](https://github.com/jheeeenn/QwenTTS_Reader/blob/v1.0.0/README.md#experimental-evaluation)

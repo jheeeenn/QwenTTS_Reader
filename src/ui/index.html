@@ -11,6 +11,7 @@
 <header class="topbar">
   <div class="brand">QwenTTS <span>Reader</span></div>
   <div class="status" role="status"><span id="status-dot" class="dot loading"></span><span id="model-status">Loading model…</span></div>
+  <button id="save-status" hidden aria-live="polite"></button>
   <nav id="views" hidden aria-label="Document view">
     <button data-view="reader">Reader</button><button data-view="split" title="Split Editor">Edit</button><button data-view="source">Source</button>
   </nav>
@@ -19,7 +20,26 @@
 </header>
 <main>
   <div id="workspace">
-  <section id="source" hidden aria-label="Markdown source"><div id="editor"></div></section>
+  <section id="source" hidden aria-label="Markdown source">
+    <div id="format" role="group" aria-label="Markdown formatting">
+      <button data-command="bold" title="Bold (⌘B)"><strong>B</strong></button>
+      <button data-command="italic" title="Italic (⌘I)"><em>I</em></button>
+      <button data-command="strike" title="Strikethrough"><s>S</s></button>
+      <span></span>
+      <button data-command="h1" title="Heading 1">H1</button>
+      <button data-command="heading" title="Heading 2">H2</button>
+      <button data-command="h3" title="Heading 3">H3</button>
+      <span></span>
+      <button data-command="bullet" title="Bullet list">• ≡</button>
+      <button data-command="numbered" title="Numbered list">1. ≡</button>
+      <button data-command="quote" title="Block quote">❝</button>
+      <span></span>
+      <button data-command="link" title="Link (⌘K)">Link</button>
+      <button data-command="code" title="Inline code">&lt;/&gt;</button>
+      <button data-command="fence" title="Code block">```</button>
+    </div>
+    <div id="editor"></div>
+  </section>
   <section class="reader" id="reader" aria-label="Markdown document">
     <div class="document-meta" id="document-meta" hidden><span id="filename"></span><span id="paragraph-count"></span></div>
     <div class="empty" id="empty">
@@ -71,7 +91,7 @@
       <button id="next" class="icon-button" title="Next paragraph" aria-label="Next paragraph" disabled>⏭</button>
       <button id="stop" class="icon-button" title="Stop playback and generation" aria-label="Stop" disabled>■</button>
     </div>
-    <label class="speed">Speed <span class="select-wrap"><select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select></span></label>
+    <label class="speed">Speed <span class="select-wrap"><select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select></span></label>
   </div>
   <div id="message" role="alert" hidden></div>
 </footer>

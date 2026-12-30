@@ -1,5 +1,23 @@
 'use strict';
 const $ = id => document.getElementById(id);
+let closing = false, saveTimer = null;
+const pendingCalls = new Set();
+
+// Track requests until the bridge has delivered their replies, including
+// background playback polls and preview work running during a close request.
+function trackedAPI(bridge) {
+  return new Proxy(bridge, {
+    get(target, name) {
+      return (...args) => {
+        if (closing) return Promise.reject(cancelled);
+        const request = target[name](...args);
+        pendingCalls.add(request);
+        return request.finally(() => pendingCalls.delete(request));
+      };
+    }
+  });
+}
+
 let api, styles, documentName = '', paragraphs = [], sections = [];
 let cursor = 0, anchor = null, epoch = 0, mode = 'idle', modelState = 'loading', serial = 0;
 let documentId = 0, loadSerial = 0, loadingDocument = false, runId = 0;
@@ -305,6 +323,7 @@ async function playSection(index, token, selectedVoice, paragraph = sections[ind
   }
 }
 async function pollPlayback() {
+  if (closing) return;
   const entry = current;
   try {
     if (entry?.selected && entry.token === epoch) {
@@ -398,6 +417,7 @@ async function exportAudio() {
   } catch (error) { if (token === epoch) { stop(false, 'error'); if (error !== cancelled) showMessage(String(error)); } }
 }
 async function pollStatus() {
+  if (closing) return;
   try {
     const result = await api.status();
     modelState = result.state;
@@ -409,7 +429,7 @@ async function pollStatus() {
   setTimeout(pollStatus, 700);
 }
 async function init() {
-  api = window.pywebview.api;
+  api = trackedAPI(window.pywebview.api);
   const config = await api.initialize();
   styles = config.styles;
   setOptions($('synthesis_mode'), Object.entries(config.synthesis_modes));
@@ -420,8 +440,13 @@ async function init() {
   if (!$('speed').value) $('speed').value = '1';
   const describe = () => { $('speaker-description').textContent = config.speakers[$('speaker').value].split(' · ')[1]; };
   describe();
-  let saveTimer;
-  function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => api.preferences(preferences()).catch(error => showMessage(String(error))), 100); }
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      api.preferences(preferences()).catch(error => showMessage(String(error)));
+    }, 100);
+  }
   function resetPreview() {
     const player = $('reference-player');
     player.pause();

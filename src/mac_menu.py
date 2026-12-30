@@ -4,6 +4,7 @@ import objc
 from concurrent.futures import Future
 
 import AppKit as A
+import WebKit
 from PyObjCTools import AppHelper
 
 
@@ -39,12 +40,34 @@ def submenu(parent, name):
 
 class ReaderMenu(A.NSObject):
     def dispatch_(self, sender):
-        self.invoke(sender.representedObject())
+        command = sender.representedObject()
+        if command == 'close':
+            self.request_close(document_only=True)
+        else:
+            self.invoke(command)
 
     @objc.python_method
     def invoke(self, command):
         self.webview.evaluateJavaScript_completionHandler_(
             'void documentCommand(' + json.dumps(str(command)) + ')', None)
+
+    @objc.python_method
+    def request_close(self, document_only=False):
+        if self.close_pending:
+            return
+        self.close_pending = True
+
+        def decided(approved, error):
+            if error or not approved:
+                self.close_pending = False
+                return
+            # A pywebview API call always tries to send a reply. Closing from
+            # inside one strands its reply thread after the Cocoa loop exits.
+            AppHelper.callAfter(self.webview.window().close)
+
+        self.webview.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler_(
+            'return await prepareClose(documentOnly)', {'documentOnly': document_only},
+            None, WebKit.WKContentWorld.pageWorld(), decided)
 
     @objc.python_method
     def refresh(self):
@@ -69,6 +92,7 @@ class ReaderMenu(A.NSObject):
     @objc.python_method
     def install(self, view, paths):
         self.webview = view
+        self.close_pending = False
         self.paths = paths
         app = A.NSApplication.sharedApplication()
         bar = app.mainMenu()

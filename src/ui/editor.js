@@ -2,11 +2,18 @@
 
 // The editable draft, saved version and active narration can all differ.
 let editor, draft = '', savedText = '', narrationText = '', previewCount = 0;
+let hasSavedFile = false;
 let pendingParagraph = null, previewTimer, revision = 0, busy = false, hasDocument = false, view = 'reader';
 const draftChanged = () => draft !== narrationText;
 
 function titleChanged() {
   const dirty = draft !== savedText;
+  const saved = hasSavedFile && !dirty;
+  const status = $('save-status');
+  status.hidden = !hasDocument;
+  status.disabled = saved;
+  status.textContent = saved ? 'Saved' : 'Not saved';
+  status.title = saved ? 'All changes saved' : 'Save document (⌘S)';
   $('filename').textContent = documentName + (dirty ? ' •' : '');
   const title = hasDocument ? $('filename').textContent + ' — QwenTTS Reader' : 'QwenTTS Reader';
   if (title === document.title) return;
@@ -76,6 +83,7 @@ async function saveDraft(saveAs = false) {
   const name = await api.save_markdown(text, saveAs);
   if (!name) return false;
   documentName = name;
+  hasSavedFile = true;
   savedText = text;
   titleChanged();
   showMessage();
@@ -89,17 +97,46 @@ async function mayReplace() {
   return choice === 'discard';
 }
 
+// WebKit awaits this decision while the native window can still serve replies.
+async function prepareClose(documentOnly) {
+  if (documentOnly && hasDocument) {
+    await documentCommand('close');
+    return false;
+  }
+  if (busy || loadingDocument) return false;
+  busy = true;
+  document.body.inert = true;
+  try {
+    if (!await mayReplace()) return false;
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      await api.preferences(preferences());
+    }
+    clearTimeout(previewTimer);
+    closing = true;
+    await Promise.allSettled([...pendingCalls]);
+    return true;
+  } catch (error) {
+    showMessage(String(error));
+    return false;
+  } finally {
+    if (!closing) {
+      busy = false;
+      document.body.inert = false;
+      if (view !== 'reader') editor.focus();
+    }
+  }
+}
+
 async function replaceDocument(command, dropped) {
   if (!await mayReplace()) return;
-  if (command === 'quit') {
-    await api.finish_close();
-    return;
-  }
   const file = await api.open_markdown(command, dropped);
   if (!file) return;
   await loadDocument(file.name, file.text);
   await api.commit_document();
   hasDocument = command !== 'close';
+  hasSavedFile = hasDocument && command !== 'new';
   $('empty').hidden = hasDocument;
   $('document-meta').hidden = !hasDocument;
   changeView(command === 'new' ? 'split' : 'reader');
@@ -140,7 +177,7 @@ const wrappers = {
   bold: ['**','**'], italic: ['*','*'], strike: ['~~','~~'], code: ['`','`'],
   link: ['[','](https://)'], fence: ['```\n','\n```']
 };
-const prefixes = {heading: '## ', quote: '> ', bullet: '- ', numbered: '1. '};
+const prefixes = {h1: '# ', heading: '## ', h3: '### ', quote: '> ', bullet: '- ', numbered: '1. '};
 
 function editMarkdown(command) {
   if (view === 'reader') changeView('split');
@@ -162,7 +199,11 @@ function editMarkdown(command) {
     const changes = [];
     for (let i = first; i <= last; i++) {
       const insert = command === 'numbered' ? (i - first + 1) + '. ' : prefixes[command];
-      changes.push({from: doc.line(i).from, insert});
+      const line = doc.line(i);
+      const heading = insert.startsWith('#') && line.text.match(/^#{1,6} +/);
+      const previous = heading ? heading[0] : '';
+      changes.push({from: line.from, to: line.from + previous.length,
+                    insert: previous === insert ? '' : insert});
     }
     editor.dispatch({changes, annotations: CM.isolateHistory.of('full')});
   }
@@ -180,12 +221,11 @@ async function documentCommand(command, dropped = null) {
   }
   if (command === 'clearRecent') return api.clear_recent();
   if (['reader','split','source'].includes(command) && hasDocument) return changeView(command);
-  if (command === 'close' && !hasDocument) command = 'quit';
   if (['undo','redo'].includes(command) && (view === 'reader' || document.activeElement.matches('input,textarea'))) {
     document.execCommand(command);
     return;
   }
-  if (command.startsWith('recent:') || ['new','open','drop','finder','close','quit','revert','save','saveAs'].includes(command)) {
+  if (command.startsWith('recent:') || ['new','open','drop','finder','close','revert','save','saveAs'].includes(command)) {
     if (!hasDocument && ['save','saveAs','revert'].includes(command)) return;
     busy = true;
     $('workspace').inert = true;
@@ -207,6 +247,12 @@ async function setupEditor() {
   editor = new CM.EditorView({parent: $('editor')});
   $('open').onclick = $('empty-open').onclick = () => documentCommand('open');
   $('new').onclick = () => documentCommand('new');
+  $('save-status').onclick = () => documentCommand('save');
+  for (const button of $('format').querySelectorAll('button')) {
+    button.setAttribute('aria-label', button.title);
+    button.onmousedown = event => event.preventDefault();
+    button.onclick = () => documentCommand(button.dataset.command);
+  }
   $('settings').onclick = () => documentCommand('sidebar');
   for (const button of $('views').children) {
     button.onclick = () => documentCommand(button.dataset.view);

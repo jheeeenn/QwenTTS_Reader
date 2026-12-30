@@ -54,7 +54,7 @@ class Bridge:
     def _closing(self):
         if self._menu is None:
             return True
-        self._menu.invoke('quit')
+        self._menu.request_close()
         return False
 
     def document_title(self, title, dirty):
@@ -65,9 +65,6 @@ class Bridge:
                 native.setTitle_(title)
                 native.setDocumentEdited_(dirty)
         on_main(update)
-
-    def finish_close(self):
-        self._window.destroy()
 
     def confirm_changes(self, name):
         from mac_menu import ask_save, on_main
