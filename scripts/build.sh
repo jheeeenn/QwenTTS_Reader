@@ -15,6 +15,9 @@ LIBDIR="$($PYTHON -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR")
 cp .runtime/libQwenPlayback.dylib "$APP/Contents/Frameworks/libQwenPlayback.dylib"
 /usr/bin/codesign --force --sign - "$APP/Contents/Frameworks/libQwenPlayback.dylib"
 cp scripts/Info.plist "$APP/Contents/Info.plist"
+if [[ -f "$APP/Contents/Resources/Reader.icns" ]]; then
+  /usr/bin/plutil -replace CFBundleIconFile -string Reader.icns "$APP/Contents/Info.plist"
+fi
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 /usr/bin/codesign --force --sign - "$APP"
 /usr/bin/codesign --verify --strict "$APP"

@@ -38,7 +38,7 @@ def spoken_inline(token):
     return ' '.join(URL.sub('', ''.join(parts)).split())
 
 
-def parse_markdown(source):
+def parse_markdown(source, *, preview=False):
     parser = MarkdownIt('commonmark', {'html': False, 'linkify': False}).enable('table').enable('strikethrough')
     # Render links as labels and images as alt text. No supplied URL reaches the DOM.
     parser.renderer.rules['link_open'] = lambda *args: '<span class="document-link">'
@@ -46,6 +46,7 @@ def parse_markdown(source):
     parser.renderer.rules['image'] = lambda tokens, idx, *_: '<span class="image-alt">' + escape(tokens[idx].content) + '</span>'
     tokens = parser.parse(source)
     paragraphs = []
+    count = 0
     for index, token in enumerate(tokens):
         if token.type != 'inline' or index == 0:
             continue
@@ -58,7 +59,13 @@ def parse_markdown(source):
         parent.hidden = False
         if index + 1 < len(tokens):
             tokens[index + 1].hidden = False
-        parent.attrSet('data-paragraph', str(len(paragraphs)))
+        parent.attrSet('data-paragraph', str(count))
+        count += 1
+        if preview:
+            continue
         paragraphs.append({'text': text, 'chunks': chunk_text(text), 'heading': parent.type == 'heading_open',
                            'heading_level': int(parent.tag[1:]) if parent.type == 'heading_open' else 0})
-    return {'html': parser.renderer.render(tokens, parser.options, {}), 'paragraphs': paragraphs, 'chunks': build_chunks(paragraphs), 'sections': build_sections(paragraphs)}
+    html = parser.renderer.render(tokens, parser.options, {})
+    if preview:
+        return {'html': html, 'count': count}
+    return {'html': html, 'paragraphs': paragraphs, 'chunks': build_chunks(paragraphs), 'sections': build_sections(paragraphs)}

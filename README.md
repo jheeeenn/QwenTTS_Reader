@@ -1,112 +1,60 @@
 # QwenTTS Reader
 
-A standalone, offline Markdown-to-speech reader for Apple Silicon macOS, powered by Qwen3-TTS and MLX Audio.
+A local Markdown reader and editor for Apple Silicon Macs. Open a document to read or listen, then switch to editing whenever you need to change a line. Speech synthesis runs offline with Qwen3-TTS and MLX Audio.
 
-QwenTTS Reader is a completed experimental application and a preliminary text-to-speech study for the future **大肥鱼 (Big Fish)** AI companion project. It explores how reusable acoustic references affect the consistency of long-form narration in English and Chinese.
+![Split Editor with bilingual Markdown and live preview](docs/editor.png)
 
-![QwenTTS Reader displaying a sample Markdown document in Base + ICL mode](docs/screenshot.png)
+## Read, edit and listen
 
-## Features
+Existing files open in **Reader**. Choose **Edit** for a syntax-highlighted editor alongside a live preview. New documents start in this split view. **Source** gives the editor the whole workspace.
 
-- Read Markdown files aloud with a minimal native macOS interface.
-- Stream speech as it is generated, with adaptive buffering, paragraph navigation, seeking and playback speed controls.
-- Explore voices and speaking styles, preview references and approve recordings for reuse.
-- Export the complete document as WAV audio.
-- Run inference locally and offline. Temporary generated audio is cleaned up on document changes and quit, while explicitly saved references and exports are retained.
-
-## Synthesis modes
-
-| Mode | Conditioning | Intended use |
-|---|---|---|
-| CustomVoice | Predefined speaker and text instructions | Voice exploration and reference generation |
-| Base + Speaker Embedding | Reference speaker embedding | Lightweight reference-based synthesis |
-| **Base + ICL** | Reference audio, transcript and speaker conditioning | Preferred mode for consistent narration |
-
-Base + ICL is the default for fresh configurations. Both Base modes share the same model checkpoint. Existing voice preferences and approved references are preserved.
-
-### Architecture
-
-Markdown is divided into bounded reading sections around semantic boundaries. A single inference worker runs one Qwen3-TTS checkpoint at a time and streams incremental audio to native AVFoundation playback. Within each section, synthesis maintains its autoregressive context. Reference-conditioned modes use a fixed approved recording throughout the reading session. The reader operates without a network connection.
-
-## Installation
-
-Requires Apple Silicon macOS 15 or later, Xcode Command Line Tools, Python 3.11 and the local MLX Audio environment. The default environment is `~/qwen-tts-env`.
-
-The existing environment should contain the pinned packages in [requirements.txt](requirements.txt). The application uses these two local checkpoints, each with its bundled speech tokenizer:
-
-| Checkpoint | Default location under `~/.lmstudio/models/mlx-community/` |
+| Action | Shortcut |
 |---|---|
-| CustomVoice | `Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit` |
-| Base | `Qwen3-TTS-12Hz-1.7B-Base-8bit` |
+| New · Open · Close | ⌘N · ⌘O · ⌘W |
+| Save · Save As | ⌘S · ⇧⌘S |
+| Reader · Split Editor · Source Editor | ⌘1 · ⌘2 · ⌘3 |
+| Bold · Italic · Link | ⌘B · ⌘I · ⌘K |
+| Find and replace · Undo · Redo | ⌘F · ⌘Z · ⇧⌘Z |
+| Play or pause · Stop | ⌘Return · ⌘. |
+| Previous · Next paragraph | ⌘[ · ⌘] |
+| Voice settings · Export WAV | ⌘, · ⇧⌘E |
 
-Both were obtained from [MLX Community on Hugging Face](https://huggingface.co/mlx-community) and occupy approximately 2.9 GiB each in the tested installation.
+Use **File → Open Recent** to revisit a document and **Edit → Markdown** for headings, lists, quotes and code. The app works with one UTF-8 document at a time, up to 5 MB. It prompts before discarding unsaved changes. If another app changes the file, Save As lets you keep a separate copy.
 
-From the repository root:
+**Edit while listening.** Each reading uses a snapshot. Typing updates the preview while playback, pause, resume and navigation continue using the original text. Stop and press Play to hear the latest edits. WAV export uses the draft at the start of export.
+
+## Voice settings
+
+| Mode | Best for |
+|---|---|
+| **Base + ICL** (default) | Consistent narration using a reference recording and its transcript |
+| Base + Speaker Embedding | Matching a speaker from a recording alone |
+| CustomVoice | Exploring preset voices and creating new references with written instructions |
+
+For either Base mode, select English or Chinese, choose a speaker and style, then generate or select a reference. Preview it, check the transcript and approve the recording. Both modes share one Base checkpoint. CustomVoice also supports reading without a reference.
+
+The reader streams audio as it generates each section. A single worker loads one checkpoint at a time. Temporary speech is cleared when switching documents or quitting. Approved recordings and candidates stay in `.runtime/references/`. Exported WAVs stay where you save them.
+
+## Build and launch
+
+Use macOS 15 or later on Apple Silicon with Xcode Command Line Tools and Python 3.11. Install the [pinned packages](requirements.txt) in your Python environment. The default is `~/qwen-tts-env`.
+
+Place both checkpoints, including their bundled speech tokenizers, under `~/.lmstudio/models/mlx-community/` (approximately 2.9 GiB each).
+
+- [Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit)
+- [Qwen3-TTS-12Hz-1.7B-Base-8bit](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit)
+
+From the repository root, run
 
 ```sh
 ./scripts/build.sh
 open 'dist/QwenTTS Reader.app'
 ```
 
-The build uses the existing environment and installs local GUI dependencies if needed. Keep the app bundle inside the project’s `dist/` directory. For differently located Python or model installations, set `QWEN_TTS_PYTHON`, or configure `model_path` and `base_model_path` in `config.local.json`.
+Keep the app in `dist/` alongside the project. The build installs local GUI dependencies if needed. [CodeMirror](src/ui/vendor/LICENSES.txt) is bundled for offline editing. To use different paths, set `QWEN_TTS_PYTHON` when building and configure `model_path` and `base_model_path` in `config.local.json`.
 
-### Usage
+## Project background
 
-1. Open or drop a Markdown document.
-2. Choose a synthesis mode, speaker, language and style.
-3. For either Base mode, select English or Chinese. Generate or choose a reference, preview its voice and transcript, then approve it.
-4. Press Play. Adjust playback speed or navigate through the document as needed.
-5. Use **Export audio** to save the complete narration as WAV.
+**v1.1.0** adds Markdown editing to the completed narration experiment for 大肥鱼 (Big Fish), a future AI companion project. In the owner's subjective listening tests on long English and Chinese documents, ICL gave the most consistent voice, emotion and accent. Playback felt seamless, with slight acceleration within long sections. Conversational latency and deliberate emotional expression remain separate research questions.
 
-CustomVoice generates reference candidates using the selected voice instruction. Base modes derive their delivery from the approved reference. Saved references live in `.runtime/references/`; disposable playback audio is stored separately.
-
-## Experimental evaluation
-
-The project owner manually listened to long English and Chinese Markdown documents, comparing all three synthesis modes. The table reports **subjective listening evaluations**. No standardized benchmark or instrumented acoustic measurement was used for these ratings.
-
-| Evaluation criteria | Base + ICL result |
-|---|---|
-| Speaker identity | Passed — consistent |
-| Emotional consistency | Passed — nearly unchanged |
-| Accent consistency | Passed — negligible variation |
-| Streaming performance | Passed — seamless in observed tests |
-| Section transitions | Passed — minimal audible silence |
-| Long-document stability | Passed |
-| Speaking-rate consistency | Acceptable — gradual acceleration within sections |
-| Human-like naturalness | Acceptable for narration |
-| AI companion suitability | Requires further evaluation |
-
-Base + ICL demonstrated substantially better perceptual consistency than CustomVoice. Speaker embedding improved identity and emotional consistency but exhibited occasional accent changes. ICL offered the best overall balance of identity, emotion, accent and playback continuity. No meaningful playback performance degradation was perceived during manual listening.
-
-English synthesis was perceived as slightly better than Chinese, despite using Vivian. The reason for this language-quality difference has yet to be established.
-
-### Controlled experiment
-
-Earlier bilingual tests compared independently generated sections using Vivian, the Calm instruction, and the same passages. Native playback ran at 1.25×, with zero underruns in all six short-document comparisons.
-
-| Mode | English TTFA | Chinese TTFA | Peak MLX memory (English / Chinese) |
-|---|---:|---:|---:|
-| CustomVoice | 1.09 s | 1.71 s | 4.20 / 4.20 GB |
-| Speaker Embedding | 1.76 s | 1.67 s | 4.20 / 4.22 GB |
-| ICL | 2.23 s | 2.32 s | 4.70 / 5.13 GB |
-
-TTFA measures the time from pressing Play to audio playback, including checkpoint switching where required. These measurements describe the tested local installation. The [benchmark script](scripts/reference_benchmark.py) and [test passages](tests/fixtures/) remain available for reproduction.
-
-## Known limitations and research opportunities
-
-| Current limitation | Potential future improvement |
-|---|---|
-| Gradual speaking-rate acceleration within long sections | Duration-aware generation, pacing control or adaptive speech-rate correction |
-| Minor pronunciation and accent variation | Higher-quality language-specific reference recordings |
-| Limited human-like naturalness compared with frontier TTS | Evaluate more capable TTS models and improved acoustic conditioning |
-| Emotional controllability not comprehensively evaluated | Develop and evaluate an emotion-specific reference library |
-| Conversational latency not comprehensively evaluated | Benchmark short conversational responses and first-audio latency |
-| Model-specific conditioning | Introduce a model-independent TTS interface in future projects |
-
-These are research opportunities for future projects. The model is suitable for local narration, while its suitability as the final voice engine for 大肥鱼 remains open. That companion will demand greater naturalness, character identity, accent consistency and intentional emotional expression.
-
-## Project status
-
-**Completed — experimental application, v1.0.0.**
-
-The original experimental objectives have been achieved. The reader is a functional local narration tool with three selectable synthesis modes. Further TTS research will take place separately as part of the future 大肥鱼 companion project.
+[Original listening evaluation and measurements](https://github.com/jheeeenn/QwenTTS_Reader/blob/v1.0.0/README.md#experimental-evaluation)

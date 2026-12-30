@@ -80,11 +80,14 @@ function setOptions(select, entries) {
 }
 function updateControls() {
   const referenceReady = $('synthesis_mode').value === 'custom' || referenceEntries.some(item => item.id === $('reference').value && item.approved);
-  const available = referenceReady && !referenceBusy && !loadingDocument && sections.length > 0 && !['loading', 'error', 'closing'].includes(modelState);
+  const pendingDraft = mode === 'idle' && draftChanged();
+  const hasSpeech = pendingDraft ? previewCount > 0 : sections.length > 0;
+  const available = referenceReady && !referenceBusy && !loadingDocument && hasSpeech &&
+    !['loading', 'error', 'closing'].includes(modelState);
   const exporting = mode === 'exporting';
   $('play').disabled = !available || exporting;
-  $('previous').disabled = !available || exporting || currentParagraph() === 0;
-  $('next').disabled = !available || exporting || currentParagraph() === paragraphs.length - 1;
+  $('previous').disabled = !available || exporting || pendingDraft || currentParagraph() === 0;
+  $('next').disabled = !available || exporting || pendingDraft || currentParagraph() === paragraphs.length - 1;
   $('stop').disabled = mode === 'idle' && !referenceBusy;
   $('export').disabled = !available || exporting;
   $('play').textContent = wanted ? 'Ⅱ' : '▶';
@@ -94,13 +97,19 @@ function updateControls() {
 function markPosition(scroll = true) {
   const paragraph = currentParagraph();
   const last = sections[cursor]?.end_paragraph;
+  const changed = draftChanged();
   $('document').querySelectorAll('[data-paragraph]').forEach(node => {
     const index = Number(node.dataset.paragraph);
-    node.classList.toggle('current', index >= paragraph && index <= last);
+    node.classList.toggle('current', !changed && index >= paragraph && index <= last);
   });
-  if (scroll && paragraph !== undefined) $('document').querySelector(`[data-paragraph="${paragraph}"]`)?.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+  if (scroll && !changed && paragraph !== undefined) $('document').querySelector(`[data-paragraph="${paragraph}"]`)?.scrollIntoView({block: 'nearest', behavior: 'smooth'});
   const range = paragraph === last ? `${paragraph + 1}` : `${paragraph + 1}–${last + 1}`;
-  $('position').textContent = paragraph === undefined ? '—' : `Paragraph ${range} of ${paragraphs.length} · Section ${cursor + 1} of ${sections.length}`;
+  if (changed) {
+    $('position').textContent = mode === 'idle' ? 'Play to read latest edits' : 'Reading earlier version';
+  } else {
+    $('position').textContent = paragraph === undefined ? '—' :
+      `Paragraph ${range} of ${paragraphs.length} · Section ${cursor + 1} of ${sections.length}`;
+  }
   updateControls();
 }
 function playbackStatus(text) { $('playback-status').textContent = text; updateControls(); }
@@ -136,16 +145,19 @@ function stop(reset = false, reason = 'stop') {
   markPosition(false);
   playbackStatus(sections.length ? 'Ready to play' : 'No document');
 }
-async function loadDocument(name, text) {
+async function loadDocument(name, text, refresh = false) {
   const nextDocument = ++loadSerial;
   loadingDocument = true;
   stop(true, 'document');
   playbackStatus('Opening document…');
   try {
     const parsed = await api.parse(text, nextDocument);
-    if (nextDocument !== loadSerial || parsed.cancelled) return;
+    if (nextDocument !== loadSerial || parsed.cancelled) throw Error('Document change cancelled.');
     documentId = nextDocument;
     documentName = name;
+    narrationText = text;
+    if (!refresh) setSource(text);
+    previewCount = parsed.paragraphs.length;
     paragraphs = parsed.paragraphs;
     sections = parsed.sections;
     anchor = null;
@@ -153,9 +165,9 @@ async function loadDocument(name, text) {
     $('document').innerHTML = parsed.html;
     $('empty').hidden = true;
     $('document-meta').hidden = false;
-    $('filename').textContent = name;
+    if (!refresh) $('filename').textContent = name;
     $('paragraph-count').textContent = `${paragraphs.length} paragraphs`;
-    $('reader').scrollTop = 0;
+    if (!refresh) $('reader').scrollTop = 0;
     cursor = 0;
     markPosition(false);
     playbackStatus(sections.length ? 'Ready to play' : 'No spoken text');
@@ -167,12 +179,6 @@ async function loadDocument(name, text) {
       updateControls();
     }
   }
-}
-async function openFile() {
-  try {
-    const file = await api.open_markdown();
-    if (file) await loadDocument(file.name, file.text);
-  } catch (error) { showMessage(String(error)); }
 }
 function enqueueSection(index, token, selectedVoice, purpose, paragraph = sections[index].paragraph) {
   const id = String(++serial);
@@ -520,13 +526,13 @@ async function init() {
     $('reference-player').playbackRate = Number($('speed').value);
     save();
   });
-  $('open').onclick = $('empty-open').onclick = openFile;
-  $('play').onclick = togglePlay;
-  $('stop').onclick = () => stop(true);
+  await setupEditor();
+  $('play').onclick = () => playLatest(false);
+  $('stop').onclick = () => { pendingParagraph = null; stop(true); };
   $('previous').onclick = () => goParagraph(currentParagraph() - 1);
   $('next').onclick = () => goParagraph(currentParagraph() + 1);
-  $('export').onclick = exportAudio;
-  $('document').addEventListener('click', event => { const node = event.target.closest('[data-paragraph]'); if (node && mode !== 'exporting') goParagraph(Number(node.dataset.paragraph)); });
+  $('export').onclick = () => playLatest(true);
+  $('document').addEventListener('click', event => { const node = event.target.closest('[data-paragraph]'); if (node && mode !== 'exporting') chooseParagraph(Number(node.dataset.paragraph)); });
   $('seek').addEventListener('pointerdown', () => { draggingSeek = true; });
   $('seek').addEventListener('pointerup', () => { draggingSeek = false; });
   $('seek').addEventListener('pointercancel', () => { draggingSeek = false; });
@@ -540,13 +546,6 @@ async function init() {
       try { await applyStatus(entry, await control(entry, 'seek', position)); }
       catch (error) { showMessage(String(error)); }
     }
-  });
-  document.addEventListener('dragover', event => { event.preventDefault(); $('reader').classList.add('dragging'); });
-  document.addEventListener('dragleave', event => { if (!event.relatedTarget) $('reader').classList.remove('dragging'); });
-  document.addEventListener('drop', async event => {
-    event.preventDefault(); $('reader').classList.remove('dragging');
-    try { const file = event.dataTransfer.files[0]; if (!file) return; if (file.size > 5000000) throw Error('Markdown files must be under 5 MB'); await loadDocument(file.name, await file.text()); }
-    catch (error) { showMessage(String(error)); }
   });
   trace('ui_ready');
   pollStatus();
