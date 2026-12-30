@@ -1,6 +1,7 @@
 import atexit
 import base64
 import os
+import json
 import signal
 import threading
 import time
@@ -11,11 +12,12 @@ APP_STARTED_NS = time.monotonic_ns()
 
 import webview
 
+from documents import Document, LIMIT
 from engine import Engine
 from markdown_doc import parse_markdown
 from performance import elapsed_ms, monotonic_ns
 from reference_conditioning import MODES, TRANSCRIPTS
-from settings import LANGUAGES, SPEAKERS, STYLES, load_preferences, model_path, save_preferences
+from settings import RUNTIME, LANGUAGES, SPEAKERS, STYLES, load_preferences, model_path, save_preferences
 
 
 class Bridge:
@@ -23,6 +25,96 @@ class Bridge:
         self._engine = engine
         self._window = None
         self._preference_lock = threading.Lock()
+        self._protected = (RUNTIME, engine.model, engine.base_model)
+        self._document = Document(self._protected)
+        self._pending = None
+        self._menu = None
+        self._finder_path = None
+        self._recent_file = RUNTIME / 'recent.json'
+        try:
+            paths = json.loads(self._recent_file.read_text())
+            self._recent = [Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()][:10]
+        except (OSError, ValueError, TypeError):
+            self._recent = []
+
+    def install_menu(self):
+        from mac_menu import ReaderMenu, on_main
+        from webview.platforms.cocoa import BrowserView
+        from webview.dom import _dnd_state
+
+        def install():
+            self._menu = ReaderMenu.alloc().init()
+            self._menu.install(BrowserView.instances[self._window.uid].webview, self._recent)
+            _dnd_state['num_listeners'] += 1
+            if self._finder_path:
+                self._menu.invoke('finder')
+
+        on_main(install)
+
+    def _closing(self):
+        if self._menu is None:
+            return True
+        self._menu.invoke('quit')
+        return False
+
+    def document_title(self, title, dirty):
+        from mac_menu import on_main
+        def update():
+            native = self._menu.webview.window()
+            if native:
+                native.setTitle_(title)
+                native.setDocumentEdited_(dirty)
+        on_main(update)
+
+    def finish_close(self):
+        self._window.destroy()
+
+    def confirm_changes(self, name):
+        from mac_menu import ask_save, on_main
+        return on_main(lambda: ask_save(name))
+
+    def _update_recent(self, path=None):
+        from mac_menu import on_main
+        self._recent[:] = ([path] + [p for p in self._recent if p != path][:9]) if path else []
+        try:
+            temp = self._recent_file.with_suffix('.tmp')
+            temp.write_text(json.dumps([str(p) for p in self._recent]))
+            temp.replace(self._recent_file)
+        except OSError:
+            pass
+        if self._menu:
+            on_main(self._menu.refresh)
+
+    def clear_recent(self):
+        self._update_recent()
+
+    def preview(self, text):
+        if len(text.encode('utf-8')) > LIMIT:
+            raise ValueError('Document exceeds the 5 MB limit.')
+        return parse_markdown(text, preview=True)
+
+    def save_markdown(self, text, save_as=False):
+        destination = None
+        if save_as or not self._document.path:
+            path = self._document.path
+            files = self._window.create_file_dialog(webview.FileDialog.SAVE,
+                directory=str(path.parent) if path else '', save_filename=path.name if path else 'Untitled.md')
+            if not files:
+                return None
+            destination = Path(files[0] if isinstance(files, (tuple, list)) else files)
+            if not destination.suffix:
+                destination = destination.with_suffix('.md')
+                if destination.exists():
+                    raise ValueError('That Markdown file exists. Choose its full name to confirm replacement.')
+        name = self._document.save(text, destination)
+        self._update_recent(self._document.path)
+        return name
+
+    def commit_document(self):
+        self._document = self._pending or Document(self._protected)
+        self._pending = None
+        if self._document.path:
+            self._update_recent(self._document.path)
 
     def initialize(self):
         return dict(speakers=SPEAKERS, languages=LANGUAGES, styles=STYLES, preferences=load_preferences(), synthesis_modes=MODES, reference_languages=list(TRANSCRIPTS))
@@ -33,7 +125,7 @@ class Bridge:
     def parse(self, text, document_id):
         if type(document_id) is not int or document_id <= 0:
             raise ValueError('Invalid document ID')
-        if not isinstance(text, str) or len(text) > 5_000_000:
+        if not isinstance(text, str) or len(text.encode('utf-8')) > LIMIT:
             raise ValueError('Markdown files must be under 5 MB')
         started = monotonic_ns()
         parsed = parse_markdown(text)
@@ -45,15 +137,38 @@ class Bridge:
             return {'cancelled': True}
         return parsed
 
-    def open_markdown(self):
-        files = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
-                                               file_types=('Markdown (*.md;*.markdown;*.txt)', 'All files (*.*)'))
-        if not files:
-            return None
-        path = Path(files[0])
-        if path.stat().st_size > 5_000_000:
-            raise ValueError('Markdown files must be under 5 MB')
-        return {'name': path.name, 'text': path.read_text(encoding='utf-8-sig')}
+    def open_markdown(self, action='open', dropped=None):
+        self._pending = None
+        if action in ('new', 'close'):
+            return dict(name='Untitled.md', text='')
+        if action == 'finder':
+            path = self._finder_path
+            self._finder_path = None
+            if not path:
+                return None
+        elif action == 'revert':
+            path = self._document.path
+            if not path:
+                return None
+        elif action.startswith('recent:'):
+            path = self._recent[int(action.split(':')[1])]
+        elif action == 'drop':
+            from webview.dom import _dnd_state
+            matches = [path for name, path in _dnd_state['paths'] if name == dropped]
+            _dnd_state['paths'].clear()
+            if not matches:
+                raise ValueError('Use File → Open to select this document.')
+            path = matches[-1]
+        else:
+            files = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                file_types=('Markdown (*.md;*.markdown;*.txt;*.mdown;*.mkd)',))
+            if not files:
+                return None
+            path = files[0]
+        candidate = Document(self._protected)
+        result = candidate.read(path)
+        self._pending = candidate
+        return result
 
     def preferences(self, values):
         with self._preference_lock:
@@ -115,12 +230,24 @@ def main(on_ready=None):
     engine = Engine(model_path(), started_ns=APP_STARTED_NS)
     atexit.register(engine.close)
     bridge = Bridge(engine)
+    from webview.platforms.cocoa import BrowserView
+
+    class ReaderAppDelegate(BrowserView.AppDelegate):
+        def application_openFile_(self, application, filename):
+            bridge._finder_path = Path(filename)
+            if bridge._menu:
+                bridge._menu.invoke('finder')
+            return True
+
+    BrowserView.AppDelegate = ReaderAppDelegate
     ui = Path(__file__).with_name('ui')
     html = (ui / 'index.html').read_text().replace('/* LOCAL_CSS */', (ui / 'style.css').read_text()).replace('/* LOCAL_JS */', (ui / 'app.js').read_text())
+    scripts = ['vendor/codemirror.js', 'editor.js']
+    html = html.replace('/* EDITOR */', '\n'.join((ui / path).read_text() for path in scripts))
     window = webview.create_window('QwenTTS Reader', html=html, js_api=bridge, width=1100, height=780,
                                    min_size=(720, 540), background_color='#000000', text_select=True)
     bridge._window = window
-    window.events.closing += engine.close
+    window.events.closing += bridge._closing
     window.events.closed += engine.close
 
     def terminate(*_):

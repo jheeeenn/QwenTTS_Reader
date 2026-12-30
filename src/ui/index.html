@@ -11,20 +11,28 @@
 <header class="topbar">
   <div class="brand">QwenTTS <span>Reader</span></div>
   <div class="status" role="status"><span id="status-dot" class="dot loading"></span><span id="model-status">Loading model…</span></div>
-  <button id="open" class="button">Open Markdown <span aria-hidden="true">↗</span></button>
+  <nav id="views" hidden aria-label="Document view">
+    <button data-view="reader">Reader</button><button data-view="split" title="Split Editor">Edit</button><button data-view="source">Source</button>
+  </nav>
+  <button id="open" class="button">Open <span aria-hidden="true">↗</span></button>
+  <button id="settings" class="button" title="Voice settings (⌘,)" aria-label="Voice settings">⚙</button>
 </header>
 <main>
+  <div id="workspace">
+  <section id="source" hidden aria-label="Markdown source"><div id="editor"></div></section>
   <section class="reader" id="reader" aria-label="Markdown document">
     <div class="document-meta" id="document-meta" hidden><span id="filename"></span><span id="paragraph-count"></span></div>
     <div class="empty" id="empty">
       <div class="file-symbol" aria-hidden="true">MD</div>
-      <h1>Open a document</h1>
+      <h1>Read or write Markdown</h1>
       <p>Drop a Markdown file here or choose a file to read aloud.</p>
-      <button class="button primary" id="empty-open">Choose Markdown file</button>
+      <button class="button primary" id="empty-open">Open Markdown</button>
+      <button class="button" id="new">New document</button>
     </div>
     <article id="document" aria-label="Rendered Markdown"></article>
   </section>
-  <aside aria-label="Voice settings">
+  </div>
+  <aside id="sidebar" aria-label="Voice settings">
     <h2>Voice settings</h2>
     <label for="synthesis_mode">Synthesis mode</label>
     <div class="select-wrap"><select id="synthesis_mode"></select></div>
@@ -67,6 +75,12 @@
   </div>
   <div id="message" role="alert" hidden></div>
 </footer>
+<dialog id="help"><h2>QwenTTS Reader</h2>
+<p>Open a Markdown file with ⌘O or start a new document with ⌘N. Use ⌘1 for Reader, ⌘2 for Split Editor, and ⌘3 for Source Editor.</p>
+<p>Use Edit → Markdown to format text. Press ⌘F to search and replace, ⌘S to save, or ⇧⌘S to save a copy.</p>
+<p>Open voice settings with ⌘, and choose an approved reference for Base modes. Press ⌘Return to play or pause. While you edit, narration continues from the original text. Stop and play to hear your changes.</p>
+<form method="dialog"><button class="button primary">Done</button></form></dialog>
+<script>/* EDITOR */</script>
 <script>/* LOCAL_JS */</script>
 </body>
 </html>
